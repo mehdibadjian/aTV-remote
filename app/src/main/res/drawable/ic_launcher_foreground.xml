@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Remote body subtle drop shadow -->
+    <path
+        android:fillColor="#40000000"
+        android:pathData="M41.5,24.5h25a7.5,7.5 0 0,1 7.5,7.5v46a7.5,7.5 0 0,1 -7.5,7.5h-25a7.5,7.5 0 0,1 -7.5,-7.5v-46a7.5,7.5 0 0,1 7.5,-7.5z" />
+
+    <!-- Minimalist aluminum Siri Remote chassis -->
+    <path
+        android:pathData="M41.5,23h25a7,7 0 0,1 7,7v46a7,7 0 0,1 -7,7h-25a7,7 0 0,1 -7,-7v-46a7,7 0 0,1 7,-7z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#5A5A60">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="73"
+                android:endY="83"
+                android:startX="35"
+                android:startY="23"
+                android:type="linear">
+                <item
+                    android:color="#3A3A3E"
+                    android:offset="0" />
+                <item
+                    android:color="#242427"
+                    android:offset="0.5" />
+                <item
+                    android:color="#19191B"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Clickpad outer ring -->
+    <path
+        android:fillColor="#111113"
+        android:pathData="M54,28.5a11.5,11.5 0 1,0 0.01,0z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#8E8E93" />
+
+    <!-- Clickpad center touch disc -->
+    <path
+        android:fillColor="#262629"
+        android:pathData="M54,34.5a5.5,5.5 0 1,0 0.01,0z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#48484A" />
+
+    <!-- Subtle power dot top right inside remote -->
+    <path
+        android:fillColor="#AEAEB2"
+        android:pathData="M67.5,26.8a1.2,1.2 0 1,0 0.01,0z" />
+
+    <!-- Back & TV buttons row -->
+    <path
+        android:fillColor="#151517"
+        android:pathData="M45.5,55.5a4.2,4.2 0 1,0 0.01,0z"
+        android:strokeWidth="1.1"
+        android:strokeColor="#6E6E73" />
+    <path
+        android:fillColor="#151517"
+        android:pathData="M62.5,55.5a4.2,4.2 0 1,0 0.01,0z"
+        android:strokeWidth="1.1"
+        android:strokeColor="#6E6E73" />
+
+    <!-- Play/Pause & Mute buttons -->
+    <path
+        android:fillColor="#151517"
+        android:pathData="M45.5,66.2a4.2,4.2 0 1,0 0.01,0z"
+        android:strokeWidth="1.0"
+        android:strokeColor="#5E5E63" />
+    <path
+        android:fillColor="#151517"
+        android:pathData="M45.5,75.2a3.2,3.2 0 1,0 0.01,0z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#4E4E52" />
+
+    <!-- Volume rocker pill -->
+    <path
+        android:fillColor="#151517"
+        android:pathData="M62.5,66.2a4.2,4.2 0 0,1 4.2,4.2v4.6a4.2,4.2 0 0,1 -8.4,0v-4.6a4.2,4.2 0 0,1 4.2,-4.2z"
+        android:strokeWidth="1.0"
+        android:strokeColor="#6E6E73" />
+
+</vector>

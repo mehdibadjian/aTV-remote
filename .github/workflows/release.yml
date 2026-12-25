@@ -1,0 +1,350 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: 'Optional extra release notes to include in the GitHub Release'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Test, Build, and Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Compute version
+        id: version
+        run: |
+          set -euo pipefail
+
+          read_prop() {
+            local key="$1"
+            local val
+            val="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" version.properties | tail -n 1 | cut -d'=' -f2- | tr -d '\r' | xargs)"
+            if [[ -z "$val" || ! "$val" =~ ^[0-9]+$ ]]; then
+              echo "::error::Invalid or missing ${key} in version.properties"
+              exit 1
+            fi
+            printf '%s' "$val"
+          }
+
+          VERSION_MAJOR="$(read_prop VERSION_MAJOR)"
+          VERSION_MINOR="$(read_prop VERSION_MINOR)"
+
+          if [[ -z "${GITHUB_RUN_NUMBER:-}" || ! "$GITHUB_RUN_NUMBER" =~ ^[0-9]+$ || "$GITHUB_RUN_NUMBER" -lt 1 ]]; then
+            echo "::error::Invalid GITHUB_RUN_NUMBER: ${GITHUB_RUN_NUMBER:-<unset>}"
+            exit 1
+          fi
+
+          VERSION_NAME="${VERSION_MAJOR}.${VERSION_MINOR}.${GITHUB_RUN_NUMBER}"
+          VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          TAG_NAME="v${VERSION_NAME}"
+
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "tag_name=${TAG_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "VERSION_NAME=${VERSION_NAME}"
+            echo "VERSION_CODE=${VERSION_CODE}"
+            echo "TAG_NAME=${TAG_NAME}"
+          } >> "$GITHUB_ENV"
+
+          echo "Resolved version: ${VERSION_NAME} (code ${VERSION_CODE}, tag ${TAG_NAME})"
+
+      - name: Configure release signing
+        id: signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+          rm -f "$KEYSTORE_PATH"
+
+          append_env() {
+            local key="$1"
+            local value="$2"
+            local delim
+            delim="EOF_$(openssl rand -hex 16)"
+            {
+              printf '%s<<%s\n' "$key" "$delim"
+              printf '%s\n' "$value"
+              printf '%s\n' "$delim"
+            } >> "$GITHUB_ENV"
+          }
+
+          has_ks=0
+          has_sp=0
+          has_alias=0
+          has_kp=0
+          [[ -n "${RELEASE_KEYSTORE_BASE64}" ]] && has_ks=1
+          [[ -n "${RELEASE_STORE_PASSWORD}" ]] && has_sp=1
+          [[ -n "${RELEASE_KEY_ALIAS}" ]] && has_alias=1
+          [[ -n "${RELEASE_KEY_PASSWORD}" ]] && has_kp=1
+          set_count=$((has_ks + has_sp + has_alias + has_kp))
+
+          if [[ "$set_count" -eq 4 ]]; then
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+            if [[ ! -s "$KEYSTORE_PATH" ]]; then
+              echo "::error::Decoded RELEASE_KEYSTORE_BASE64 produced an empty keystore file."
+              exit 1
+            fi
+            keytool -list \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass:env RELEASE_STORE_PASSWORD \
+              >/dev/null
+
+            append_env "RELEASE_STORE_FILE" "$KEYSTORE_PATH"
+            append_env "RELEASE_STORE_PASSWORD" "$RELEASE_STORE_PASSWORD"
+            append_env "RELEASE_KEY_ALIAS" "$RELEASE_KEY_ALIAS"
+            append_env "RELEASE_KEY_PASSWORD" "$RELEASE_KEY_PASSWORD"
+            SIGNING_MODE="production"
+            echo "Using production signing keystore from repository secrets."
+          else
+            if [[ "$set_count" -gt 0 ]]; then
+              echo "::warning::Only ${set_count}/4 release signing secrets are configured; falling back to an ephemeral CI self-signed keystore."
+            else
+              echo "::warning::No release signing secrets configured; generating an ephemeral CI self-signed keystore."
+            fi
+
+            CI_KEY_ALIAS="atv-remote-ci"
+            CI_PASSWORD="$(openssl rand -base64 32 | tr -d '\n')"
+            echo "::add-mask::${CI_PASSWORD}"
+            export CI_PASSWORD
+
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -alias "$CI_KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass:env CI_PASSWORD \
+              -keypass:env CI_PASSWORD \
+              -dname "CN=aTV Remote CI, OU=Release, O=aTV Remote, L=Unknown, S=Unknown, C=US"
+
+            append_env "RELEASE_STORE_FILE" "$KEYSTORE_PATH"
+            append_env "RELEASE_STORE_PASSWORD" "$CI_PASSWORD"
+            append_env "RELEASE_KEY_ALIAS" "$CI_KEY_ALIAS"
+            append_env "RELEASE_KEY_PASSWORD" "$CI_PASSWORD"
+            SIGNING_MODE="ci-self-signed"
+          fi
+
+          append_env "SIGNING_MODE" "$SIGNING_MODE"
+          echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Run quality gate (unit tests, loopback tests, and Android Lint)
+        run: ./gradlew :core:protocol:test testDebugUnitTest lintDebug --stacktrace
+
+      - name: Build Debug APK, Release APK, and Release AAB
+        run: |
+          ./gradlew assembleDebug assembleRelease bundleRelease \
+            -PversionCode="${VERSION_CODE}" \
+            -PversionName="${VERSION_NAME}" \
+            --stacktrace
+
+      - name: Stage release assets and generate checksums
+        run: |
+          set -euo pipefail
+
+          RELEASE_APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          DEBUG_APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
+
+          for artifact in "$RELEASE_APK_SRC" "$DEBUG_APK_SRC" "$RELEASE_AAB_SRC"; do
+            if [[ ! -f "$artifact" ]]; then
+              echo "::error::Expected build artifact not found: ${artifact}"
+              exit 1
+            fi
+          done
+
+          RELEASE_APK_NAME="aTV-remote-${TAG_NAME}-release.apk"
+          DEBUG_APK_NAME="aTV-remote-${TAG_NAME}-debug.apk"
+          RELEASE_AAB_NAME="aTV-remote-${TAG_NAME}-release.aab"
+
+          rm -rf dist
+          mkdir -p dist
+
+          cp "$RELEASE_APK_SRC" "dist/${RELEASE_APK_NAME}"
+          cp "$DEBUG_APK_SRC" "dist/${DEBUG_APK_NAME}"
+          cp "$RELEASE_AAB_SRC" "dist/${RELEASE_AAB_NAME}"
+
+          (
+            cd dist
+            sha256sum "$RELEASE_APK_NAME" "$DEBUG_APK_NAME" "$RELEASE_AAB_NAME" > SHA256SUMS.txt
+          )
+
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aTV-remote-${{ steps.version.outputs.tag_name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Upload failure test and lint reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-failure-reports-${{ steps.version.outputs.tag_name || github.run_number }}
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+            **/build/reports/lint-results-*.html
+            **/build/reports/lint-results-*.xml
+          if-no-files-found: warn
+
+      - name: Generate release notes
+        env:
+          EXTRA_NOTES: ${{ github.event.inputs.release_notes || '' }}
+        run: |
+          set -euo pipefail
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          PREV_TAG="$(git describe --tags --abbrev=0 --exclude="$TAG_NAME" HEAD 2>/dev/null || true)"
+
+          if [[ -n "$PREV_TAG" ]]; then
+            CHANGELOG="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD")"
+            if [[ -z "$CHANGELOG" ]]; then
+              CHANGELOG="$(git log --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD")"
+            fi
+            CHANGELOG_HEADER="Changes since ${PREV_TAG}"
+          else
+            CHANGELOG="$(git log --no-merges --pretty=format:'- %s (%h)' -n 50 HEAD)"
+            if [[ -z "$CHANGELOG" ]]; then
+              CHANGELOG="$(git log --pretty=format:'- %s (%h)' -n 50 HEAD)"
+            fi
+            CHANGELOG_HEADER="Changes in this release"
+          fi
+
+          if [[ -z "$CHANGELOG" ]]; then
+            CHANGELOG="- No commit entries detected."
+          fi
+
+          {
+            echo "## aTV Remote ${TAG_NAME}"
+            echo ""
+            echo "- **Version:** \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"
+            echo "- **Commit:** \`${SHORT_SHA}\` (\`${GITHUB_SHA}\`)"
+            echo "- **Signing mode:** \`${SIGNING_MODE}\`"
+            echo ""
+
+            if [[ "$SIGNING_MODE" == "ci-self-signed" ]]; then
+              echo "> **Warning — Ephemeral CI Self-Signed Build**"
+              echo ">"
+              echo "> This release was signed with a temporary CI-generated keystore because production signing secrets were not fully configured."
+              echo "> Each CI run generates a new certificate, so Android will require uninstalling a previous CI-signed build before installing this update."
+              echo ">"
+              echo "> To enable stable production signing, add these GitHub Actions repository secrets:"
+              echo "> \`RELEASE_KEYSTORE_BASE64\`, \`RELEASE_STORE_PASSWORD\`, \`RELEASE_KEY_ALIAS\`, and \`RELEASE_KEY_PASSWORD\`."
+              echo ""
+            fi
+
+            if [[ -n "${EXTRA_NOTES}" ]]; then
+              echo "### Release Notes"
+              echo ""
+              printf '%s\n' "${EXTRA_NOTES}"
+              echo ""
+            fi
+
+            echo "### ${CHANGELOG_HEADER}"
+            echo ""
+            printf '%s\n' "$CHANGELOG"
+            echo ""
+
+            echo "### Assets & SHA-256 Checksums"
+            echo ""
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            while read -r hash filename; do
+              printf '| `%s` | `%s` |\n' "$filename" "$hash"
+            done < dist/SHA256SUMS.txt
+            echo ""
+            echo "- \`aTV-remote-${TAG_NAME}-release.apk\`: Minified and resource-shrunk release APK for sideloading."
+            echo "- \`aTV-remote-${TAG_NAME}-debug.apk\`: Debug APK (\`.debug\` application ID suffix, installs side-by-side)."
+            echo "- \`aTV-remote-${TAG_NAME}-release.aab\`: Android App Bundle for distribution."
+            echo "- \`SHA256SUMS.txt\`: Checksum manifest (\`sha256sum -c SHA256SUMS.txt\`)."
+            echo ""
+
+            echo "### Android Sideload Instructions"
+            echo ""
+            echo "1. Download \`aTV-remote-${TAG_NAME}-release.apk\` (and optionally \`SHA256SUMS.txt\`)."
+            echo "2. Optionally verify integrity: \`sha256sum -c SHA256SUMS.txt\` (ignoring missing files you did not download)."
+            echo "3. On your Android device (Android 8.0 / API 26+), allow **Install unknown apps** for your browser or file manager, then open the APK."
+            echo "4. Or install via ADB:"
+            echo "   \`\`\`bash"
+            echo "   adb install -r aTV-remote-${TAG_NAME}-release.apk"
+            echo "   \`\`\`"
+            echo "   *(If switching between different signing keys, uninstall the existing app first: \`adb uninstall com.atvremote.app\`.)*"
+          } > release_notes.md
+
+          cat release_notes.md
+
+      - name: Tag commit and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} already exists; updating assets and release notes."
+            gh release upload "$TAG_NAME" dist/* --clobber
+            gh release edit "$TAG_NAME" \
+              --title "aTV Remote ${TAG_NAME}" \
+              --notes-file release_notes.md
+          else
+            if ! git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "$TAG_NAME" -m "Release ${TAG_NAME}"
+            fi
+
+            if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              git push origin "$TAG_NAME"
+            fi
+
+            gh release create "$TAG_NAME" dist/* \
+              --title "aTV Remote ${TAG_NAME}" \
+              --notes-file release_notes.md
+          fi
+
+      - name: Clean up temporary signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.keystore"

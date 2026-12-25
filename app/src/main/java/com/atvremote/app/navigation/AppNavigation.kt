@@ -1,0 +1,109 @@
+package com.atvremote.app.navigation
+
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.atvremote.app.ui.findremote.FindRemoteScreen
+import com.atvremote.app.ui.remote.RemoteScreen
+import com.atvremote.app.viewmodel.FindRemoteViewModel
+import com.atvremote.app.viewmodel.RemoteViewModel
+
+/**
+ * Top-level navigation routes for the app.
+ */
+object AppRoutes {
+    const val REMOTE = "remote"
+    const val FIND_REMOTE = "find_remote"
+}
+
+/**
+ * Main navigation graph hosting the Apple TV remote and the modal-style Find Remote radar screen.
+ */
+@Composable
+fun AppNavigation(
+    remoteViewModel: RemoteViewModel,
+    findRemoteViewModel: FindRemoteViewModel,
+    onRouteChanged: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    navController: NavHostController = rememberNavController(),
+) {
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route ?: AppRoutes.REMOTE
+    val remoteUiState by remoteViewModel.uiState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(currentRoute) {
+        onRouteChanged(currentRoute)
+    }
+
+    NavHost(
+        navController = navController,
+        startDestination = AppRoutes.REMOTE,
+        modifier = modifier,
+    ) {
+        composable(
+            route = AppRoutes.REMOTE,
+            enterTransition = {
+                fadeIn(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing))
+            },
+            exitTransition = {
+                fadeOut(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing))
+            },
+        ) {
+            RemoteScreen(
+                viewModel = remoteViewModel,
+                onOpenFindRemote = {
+                    navController.navigate(AppRoutes.FIND_REMOTE) {
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+
+        composable(
+            route = AppRoutes.FIND_REMOTE,
+            enterTransition = {
+                slideInVertically(
+                    animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+                    initialOffsetY = { fullHeight -> fullHeight / 2 },
+                ) + fadeIn(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing))
+            },
+            exitTransition = {
+                slideOutVertically(
+                    animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                    targetOffsetY = { fullHeight -> fullHeight / 2 },
+                ) + fadeOut(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing))
+            },
+            popEnterTransition = {
+                slideInVertically(
+                    animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+                    initialOffsetY = { fullHeight -> fullHeight / 2 },
+                ) + fadeIn(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing))
+            },
+            popExitTransition = {
+                slideOutVertically(
+                    animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                    targetOffsetY = { fullHeight -> fullHeight / 2 },
+                ) + fadeOut(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing))
+            },
+        ) {
+            FindRemoteScreen(
+                viewModel = findRemoteViewModel,
+                activeDevice = remoteUiState.activeDevice,
+                onClose = { navController.popBackStack() },
+            )
+        }
+    }
+}
