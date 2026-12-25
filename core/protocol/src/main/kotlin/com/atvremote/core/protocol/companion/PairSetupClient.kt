@@ -13,6 +13,10 @@ import com.atvremote.core.protocol.tlv8.HapErrorCode
 import com.atvremote.core.protocol.tlv8.Tlv8Codec
 import com.atvremote.core.protocol.tlv8.TlvTag
 import com.atvremote.core.protocol.tlv8.get
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.bouncycastle.crypto.InvalidCipherTextException
 import java.util.UUID
 
@@ -28,7 +32,7 @@ open class PairSetupClient(
         host: String,
         port: Int,
         clientName: String = "aTV Remote",
-    ): PairingSession {
+    ): PairingSession = withContext(Dispatchers.IO) {
         val transport = CompanionTransport(requestTimeoutMs = requestTimeoutMs)
         try {
             transport.connect(host, port)
@@ -59,18 +63,27 @@ open class PairSetupClient(
             val serverPublicKey = m2Tlv[TlvTag.PublicKey]
                 ?: throw PairingException.ProtocolError("Missing PublicKey in Pair-Setup M2")
 
-            return ActivePairingSession(
+            ActivePairingSession(
                 transport = transport,
                 salt = salt,
                 serverPublicKey = serverPublicKey,
                 clientName = clientName,
                 requestTimeoutMs = requestTimeoutMs,
             )
+        } catch (e: CancellationException) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                transport.close()
+            }
+            throw e
         } catch (e: PairingException) {
-            transport.close()
+            withContext(NonCancellable + Dispatchers.IO) {
+                transport.close()
+            }
             throw e
         } catch (e: Exception) {
-            transport.close()
+            withContext(NonCancellable + Dispatchers.IO) {
+                transport.close()
+            }
             throw PairingException.ConnectionFailed(e.message ?: "Failed to start pairing", e)
         }
     }
@@ -85,7 +98,7 @@ open class PairSetupClient(
         @Volatile
         private var finished = false
 
-        override suspend fun submitPin(pin: String): HapCredentials {
+        override suspend fun submitPin(pin: String): HapCredentials = withContext(Dispatchers.IO) {
             if (finished || transport.isClosed) {
                 throw PairingException.ProtocolError("Pairing session is already closed")
             }
@@ -151,14 +164,15 @@ open class PairSetupClient(
                 val iosInfo = iosDeviceX + clientIdBytes + clientKeys.publicKey
                 val iosSignature = HapCrypto.ed25519Sign(clientKeys.privateKey, iosInfo)
 
+                val macBytes = randomMacBytes()
                 val nameOpack = OpackCodec.encode(
                     opackDict(
                         "altIRK" to OpackBytes(HapCrypto.randomBytes(16)),
                         "accountID" to OpackString(clientId),
                         "model" to OpackString("iPhone17,1"),
-                        "wifiMAC" to OpackString(randomMac()),
+                        "wifiMAC" to OpackBytes(macBytes),
                         "name" to OpackString(clientName),
-                        "mac" to OpackString(randomMac()),
+                        "mac" to OpackBytes(macBytes),
                     )
                 )
 
@@ -180,7 +194,10 @@ open class PairSetupClient(
 
                 val m6Resp = transport.sendAuthFrame(
                     frameType = FrameType.PS_Next,
-                    payload = opackDict("_pd" to OpackBytes(outerM5Tlv)),
+                    payload = opackDict(
+                        "_pd" to OpackBytes(outerM5Tlv),
+                        "_pwTy" to OpackInt(1),
+                    ),
                     expectedResponseType = FrameType.PS_Next,
                     timeoutMs = requestTimeoutMs,
                 )
@@ -225,26 +242,32 @@ open class PairSetupClient(
                     throw PairingException.AuthenticationFailed("Invalid Apple TV signature in Pair-Setup M6")
                 }
 
-                return HapCredentials(
+                HapCredentials(
                     atvId = String(atvIdBytes, Charsets.UTF_8),
                     atvLtpkHex = atvPubKey.toHex(),
                     clientId = clientId,
                     clientLtskHex = clientKeys.privateKey.toHex(),
                     rpId = rpId,
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: PairingException) {
                 throw e
             } catch (e: Exception) {
                 throw PairingException.ProtocolError(e.message ?: "Pair-Setup failed", e)
             } finally {
-                finished = true
-                transport.close()
+                withContext(NonCancellable + Dispatchers.IO) {
+                    finished = true
+                    transport.close()
+                }
             }
         }
 
         override suspend fun cancel() {
-            finished = true
-            transport.close()
+            withContext(NonCancellable + Dispatchers.IO) {
+                finished = true
+                transport.close()
+            }
         }
     }
 
@@ -271,11 +294,11 @@ open class PairSetupClient(
             }
         }
 
-        private fun randomMac(): String {
+        private fun randomMacBytes(): ByteArray {
             val bytes = HapCrypto.randomBytes(6)
             // Locally administered unicast MAC.
             bytes[0] = ((bytes[0].toInt() and 0xFE) or 0x02).toByte()
-            return bytes.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
+            return bytes
         }
     }
 }

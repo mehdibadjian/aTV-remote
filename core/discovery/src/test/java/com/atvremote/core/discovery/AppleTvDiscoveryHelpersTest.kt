@@ -1,11 +1,17 @@
 package com.atvremote.core.discovery
 
 import com.atvremote.core.discovery.model.DiscoveredAppleTv
+import com.atvremote.core.discovery.nsd.SafeNsdCallbackExecutor
 import com.atvremote.core.discovery.nsd.computeStableDeviceId
 import com.atvremote.core.discovery.nsd.filterAndSort
 import com.atvremote.core.discovery.nsd.pickPreferredHostAddress
 import java.net.InetAddress
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -59,5 +65,43 @@ class AppleTvDiscoveryHelpersTest {
 
         val allDevices = devices.filterAndSort(includeNonAppleTv = true)
         assertEquals(listOf("Bedroom", "living room", "Mac Studio"), allDevices.map { it.name })
+    }
+
+    @Test
+    fun safeNsdCallbackExecutorRunsWhenOpenAndDropsWhenClosed() {
+        val isClosed = AtomicBoolean(false)
+        val delegateCalls = AtomicInteger(0)
+        val executed = AtomicInteger(0)
+        val delegate = Executor { runnable ->
+            delegateCalls.incrementAndGet()
+            runnable.run()
+        }
+        val safeExecutor = SafeNsdCallbackExecutor(delegate, isClosed)
+
+        safeExecutor.execute { executed.incrementAndGet() }
+        assertEquals(1, delegateCalls.get())
+        assertEquals(1, executed.get())
+
+        isClosed.set(true)
+        safeExecutor.execute { executed.incrementAndGet() }
+        assertEquals(1, delegateCalls.get())
+        assertEquals(1, executed.get())
+    }
+
+    @Test
+    fun safeNsdCallbackExecutorSwallowsRejectedExecutionAndTaskErrors() {
+        val isClosed = AtomicBoolean(false)
+        val rejectingDelegate = Executor { throw RejectedExecutionException("executor shut down") }
+        val rejectingExecutor = SafeNsdCallbackExecutor(rejectingDelegate, isClosed)
+        rejectingExecutor.execute { /* should not throw */ }
+
+        val ran = AtomicBoolean(false)
+        val directExecutor = SafeNsdCallbackExecutor(Executor { it.run() }, isClosed)
+        directExecutor.execute {
+            ran.set(true)
+            throw IllegalStateException("callback failure")
+        }
+        assertEquals(true, ran.get())
+        assertFalse(isClosed.get())
     }
 }

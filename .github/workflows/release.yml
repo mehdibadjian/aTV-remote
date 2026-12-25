@@ -130,6 +130,21 @@ jobs:
               -storepass:env RELEASE_STORE_PASSWORD \
               >/dev/null
 
+            PROBE_DIR="$(mktemp -d "${RUNNER_TEMP}/ks-probe.XXXXXX")"
+            printf 'probe\n' > "${PROBE_DIR}/probe.txt"
+            jar cf "${PROBE_DIR}/probe.jar" -C "${PROBE_DIR}" probe.txt
+            if ! jarsigner \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass:env RELEASE_STORE_PASSWORD \
+              -keypass:env RELEASE_KEY_PASSWORD \
+              "${PROBE_DIR}/probe.jar" \
+              "$RELEASE_KEY_ALIAS" >/dev/null 2>&1; then
+              rm -rf "$PROBE_DIR"
+              echo "::error::Failed to unlock private key alias '${RELEASE_KEY_ALIAS}' using RELEASE_STORE_PASSWORD and RELEASE_KEY_PASSWORD (note: PKCS12 requires identical store and key passwords)."
+              exit 1
+            fi
+            rm -rf "$PROBE_DIR"
+
             append_env "RELEASE_STORE_FILE" "$KEYSTORE_PATH"
             append_env "RELEASE_STORE_PASSWORD" "$RELEASE_STORE_PASSWORD"
             append_env "RELEASE_KEY_ALIAS" "$RELEASE_KEY_ALIAS"

@@ -22,4 +22,5 @@
 # BouncyCastle lightweight crypto API
 -dontwarn org.bouncycastle.**
 -keep class org.bouncycastle.crypto.** { *; }
+-keep class org.bouncycastle.math.** { *; }
 -keep class org.bouncycastle.util.** { *; }

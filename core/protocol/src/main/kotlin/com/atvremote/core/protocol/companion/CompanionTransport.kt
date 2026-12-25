@@ -9,10 +9,12 @@ import com.atvremote.core.protocol.opack.getDict
 import com.atvremote.core.protocol.opack.getInt
 import com.atvremote.core.protocol.opack.getString
 import com.atvremote.core.protocol.opack.opackDict
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -210,6 +212,16 @@ class CompanionTransport(
                     ((header[2].toInt() and 0xFF) shl 8) or
                     (header[3].toInt() and 0xFF)
 
+                val frameType = FrameType.fromValue(frameTypeByte)
+                if (frameType == null && frameLen > MAX_UNKNOWN_FRAME_LENGTH) {
+                    throw PairingException.ProtocolError(
+                        "Unexpected frame type 0x${frameTypeByte.toString(16)} with length $frameLen"
+                    )
+                }
+                if (frameLen > MAX_READ_FRAME_LENGTH) {
+                    throw PairingException.ProtocolError("Frame length exceeds safety limit: $frameLen")
+                }
+
                 val body = ByteArray(frameLen)
                 if (frameLen > 0) {
                     readFully(input, body)
@@ -222,15 +234,19 @@ class CompanionTransport(
                     body
                 }
 
-                val frameType = FrameType.fromValue(frameTypeByte) ?: continue
-                if (frameType == FrameType.NoOp) continue
+                if (frameType == null || frameType == FrameType.NoOp) continue
 
                 val decoded = OpackCodec.decode(plaintext) as? OpackDict ?: continue
                 dispatchFrame(frameType, decoded)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: EOFException) {
             disconnectCause = if (closed.get()) null else e
         } catch (e: Exception) {
+            disconnectCause = if (closed.get()) null else e
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
             disconnectCause = if (closed.get()) null else e
         } finally {
             closeInternal(disconnectCause)
@@ -283,6 +299,10 @@ class CompanionTransport(
         closeInternal(null)
     }
 
+    suspend fun closeAsync() = withContext(NonCancellable + Dispatchers.IO) {
+        close()
+    }
+
     private fun closeInternal(cause: Throwable?) {
         if (!closed.compareAndSet(false, true)) return
         val failure = when (cause) {
@@ -291,13 +311,21 @@ class CompanionTransport(
             else -> PairingException.ConnectionFailed(cause.message ?: "Connection lost", cause)
         }
 
-        try {
-            socket?.close()
-        } catch (_: IOException) {
-            // Ignore close errors.
-        }
+        val sockToClose = socket
         socket = null
         output = null
+        if (sockToClose != null) {
+            try {
+                sockToClose.close()
+            } catch (_: IOException) {
+                // Ignore close errors.
+            } catch (_: Throwable) {
+                // Fallback for NetworkOnMainThreadException if close() was called on Main.
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { sockToClose.close() }
+                }
+            }
+        }
 
         val authKeys = pendingAuthWaiters.keys.toList()
         for (key in authKeys) {
@@ -317,6 +345,8 @@ class CompanionTransport(
         const val HEADER_SIZE = 4
         const val GCM_OR_POLY1305_TAG_LEN = 16
         const val MAX_FRAME_LENGTH = 0x00FFFFFF
+        const val MAX_UNKNOWN_FRAME_LENGTH = 65_536
+        const val MAX_READ_FRAME_LENGTH = 4 * 1024 * 1024
 
         const val MESSAGE_TYPE_EVENT = 1L
         const val MESSAGE_TYPE_REQUEST = 2L

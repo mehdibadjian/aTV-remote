@@ -10,6 +10,8 @@ import com.atvremote.core.protocol.opack.opackDict
 import com.atvremote.core.protocol.tlv8.Tlv8Codec
 import com.atvremote.core.protocol.tlv8.TlvTag
 import com.atvremote.core.protocol.tlv8.get
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.bouncycastle.crypto.InvalidCipherTextException
 
 class PairVerifyClient(
@@ -18,7 +20,7 @@ class PairVerifyClient(
     suspend fun verify(
         transport: CompanionTransport,
         credentials: HapCredentials,
-    ): CompanionSessionCipher {
+    ): CompanionSessionCipher = withContext(Dispatchers.IO) {
         val eph = HapCrypto.x25519Generate()
         val clientLtsk = credentials.clientLtskHex.hexToBytes()
         val atvLtpk = credentials.atvLtpkHex.hexToBytes()
@@ -135,6 +137,6 @@ class PairVerifyClient(
 
         val cipher = CompanionSessionCipher(outKey32 = outKey, inKey32 = inKey)
         transport.enableEncryption(cipher)
-        return cipher
+        cipher
     }
 }

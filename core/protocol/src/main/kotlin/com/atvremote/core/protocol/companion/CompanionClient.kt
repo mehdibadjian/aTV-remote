@@ -75,133 +75,143 @@ class CompanionClient(
         clientName: String,
     ) {
         lifecycleMutex.withLock {
-            disconnectLocked()
-            intentionalDisconnect = false
-            _connectionState.value = ConnectionState.Connecting
-
-            lateinit var newTransport: CompanionTransport
-            newTransport = CompanionTransport(
-                requestTimeoutMs = requestTimeoutMs,
-                onDisconnect = { cause ->
-                    if (transport === newTransport && !intentionalDisconnect) {
-                        transport = null
-                        touchSessionOpen = false
-                        currentSessionUuid = null
-                        _connectionState.value = if (cause != null) {
-                            ConnectionState.Error(cause.message ?: "Disconnected", requiresRepair = false)
-                        } else {
-                            ConnectionState.Disconnected
-                        }
-                    }
-                },
-            )
-
-            transport = newTransport
-            eventJob = scope.launch {
-                newTransport.events.collect { event ->
-                    handleEvent(event)
-                }
-            }
-
-            try {
-                newTransport.connect(host, port)
-                PairVerifyClient(requestTimeoutMs = requestTimeoutMs).verify(newTransport, credentials)
-
-                // _systemInfo
-                newTransport.sendRequest(
-                    identifier = "_systemInfo",
-                    content = opackDict(
-                        "_i" to OpackString(credentials.rpId),
-                        "_idsID" to OpackString(credentials.clientId),
-                        "_pubID" to OpackString(credentials.clientId),
-                        "_bf" to OpackInt(0),
-                        "_cf" to OpackInt(512),
-                        "_clFl" to OpackInt(128),
-                        "_sf" to OpackInt(256),
-                        "_sv" to OpackString("170.18"),
-                        "model" to OpackString("iPhone17,1"),
-                        "name" to OpackString(clientName),
-                    ),
-                )
-
-                // _sessionStart: combine remoteSid (upper 32 bits) | localSid (lower 32 bits)
-                val localSid = generateLocalSid()
-                val sessionResp = newTransport.sendRequest(
-                    identifier = "_sessionStart",
-                    content = opackDict(
-                        "_srvT" to OpackString("com.apple.tvremoteservices"),
-                        "_sid" to OpackInt(localSid),
-                    ),
-                )
-                val remoteSid = (sessionResp.getInt("_sid") ?: 0L) and 0xFFFFFFFFL
-                sessionId = (remoteSid shl 32) or localSid
-
-                // Negotiate TVRC v1.2 when supported; fall back to legacy HID commands otherwise.
-                tvrcMode = try {
-                    newTransport.sendRequest(
-                        identifier = "TVRCSessionStart",
-                        content = opackDict("ProtocolVersionKey" to OpackString("1.2")),
-                    )
-                    true
-                } catch (e: CompanionCommandException) {
-                    false
-                }
-
-                // Register for state/media events.
-                newTransport.sendEvent(
-                    identifier = "_interest",
-                    content = opackDict(
-                        "_regEvents" to opackArray(
-                            OpackString("_iMC"),
-                            OpackString("MediaControlStatus"),
-                            OpackString("SystemStatus"),
-                            OpackString("TVSystemStatus"),
-                            OpackString("NowPlayingInfo"),
-                        ),
-                    ),
-                )
-
-                // Start Remote Text Input monitoring (non-fatal).
-                try {
-                    val tiResp = newTransport.sendRequest("_tiStart", opackDict())
-                    tiResp.getBytes("_tiD")?.let { applyTextInputPayload(it, active = true) }
-                } catch (_: CompanionCommandException) {
-                    // Non-fatal if device does not support or has no active text input.
-                }
-
-                // Fetch initial attention state (non-fatal).
-                try {
-                    refreshAttentionStateWith(newTransport)
-                } catch (_: CompanionCommandException) {
-                    // Non-fatal.
-                }
-
-                touchSessionOpen = false
-                _connectionState.value = ConnectionState.Connected
-            } catch (e: CancellationException) {
+            withContext(Dispatchers.IO) {
                 disconnectLocked()
-                throw e
-            } catch (e: PairingException.AuthenticationFailed) {
-                disconnectLocked(updateState = false)
-                _connectionState.value = ConnectionState.Error(
-                    message = e.message ?: "Authentication failed",
-                    requiresRepair = true,
+                intentionalDisconnect = false
+                _connectionState.value = ConnectionState.Connecting
+
+                lateinit var newTransport: CompanionTransport
+                newTransport = CompanionTransport(
+                    requestTimeoutMs = requestTimeoutMs,
+                    onDisconnect = { cause ->
+                        if (transport === newTransport && !intentionalDisconnect) {
+                            transport = null
+                            touchSessionOpen = false
+                            currentSessionUuid = null
+                            _connectionState.value = if (cause != null) {
+                                ConnectionState.Error(cause.message ?: "Disconnected", requiresRepair = false)
+                            } else {
+                                ConnectionState.Disconnected
+                            }
+                        }
+                    },
                 )
-                throw e
-            } catch (e: Exception) {
-                disconnectLocked(updateState = false)
-                _connectionState.value = ConnectionState.Error(
-                    message = e.message ?: "Connection failed",
-                    requiresRepair = false,
-                )
-                throw e
+
+                transport = newTransport
+                eventJob = scope.launch {
+                    newTransport.events.collect { event ->
+                        handleEvent(event)
+                    }
+                }
+
+                try {
+                    newTransport.connect(host, port)
+                    PairVerifyClient(requestTimeoutMs = requestTimeoutMs).verify(newTransport, credentials)
+
+                    // _systemInfo
+                    newTransport.sendRequest(
+                        identifier = "_systemInfo",
+                        content = opackDict(
+                            "_i" to OpackString(credentials.rpId),
+                            "_idsID" to OpackString(credentials.clientId),
+                            "_pubID" to OpackString(credentials.clientId),
+                            "_bf" to OpackInt(0),
+                            "_cf" to OpackInt(512),
+                            "_clFl" to OpackInt(128),
+                            "_sf" to OpackInt(256),
+                            "_sv" to OpackString("170.18"),
+                            "model" to OpackString("iPhone17,1"),
+                            "name" to OpackString(clientName),
+                        ),
+                    )
+
+                    // _sessionStart: combine remoteSid (upper 32 bits) | localSid (lower 32 bits)
+                    val localSid = generateLocalSid()
+                    val sessionResp = newTransport.sendRequest(
+                        identifier = "_sessionStart",
+                        content = opackDict(
+                            "_srvT" to OpackString("com.apple.tvremoteservices"),
+                            "_sid" to OpackInt(localSid),
+                        ),
+                    )
+                    val remoteSid = (sessionResp.getInt("_sid") ?: 0L) and 0xFFFFFFFFL
+                    sessionId = (remoteSid shl 32) or localSid
+
+                    // Negotiate TVRC v1.2 when supported; fall back to legacy HID commands otherwise.
+                    tvrcMode = try {
+                        newTransport.sendRequest(
+                            identifier = "TVRCSessionStart",
+                            content = opackDict("ProtocolVersionKey" to OpackString("1.2")),
+                        )
+                        true
+                    } catch (e: CompanionCommandException) {
+                        false
+                    }
+
+                    // Register for state/media events.
+                    newTransport.sendEvent(
+                        identifier = "_interest",
+                        content = opackDict(
+                            "_regEvents" to opackArray(
+                                OpackString("_iMC"),
+                                OpackString("MediaControlStatus"),
+                                OpackString("SystemStatus"),
+                                OpackString("TVSystemStatus"),
+                                OpackString("NowPlayingInfo"),
+                            ),
+                        ),
+                    )
+
+                    // Start Remote Text Input monitoring (non-fatal).
+                    try {
+                        val tiResp = newTransport.sendRequest("_tiStart", opackDict())
+                        tiResp.getBytes("_tiD")?.let { applyTextInputPayload(it, active = true) }
+                    } catch (_: CompanionCommandException) {
+                        // Non-fatal if device does not support or has no active text input.
+                    }
+
+                    // Fetch initial attention state (non-fatal).
+                    try {
+                        refreshAttentionStateWith(newTransport)
+                    } catch (_: CompanionCommandException) {
+                        // Non-fatal.
+                    }
+
+                    touchSessionOpen = false
+                    _connectionState.value = ConnectionState.Connected
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        disconnectLocked()
+                    }
+                    throw e
+                } catch (e: PairingException.AuthenticationFailed) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        disconnectLocked(updateState = false)
+                    }
+                    _connectionState.value = ConnectionState.Error(
+                        message = e.message ?: "Authentication failed",
+                        requiresRepair = true,
+                    )
+                    throw e
+                } catch (e: Exception) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        disconnectLocked(updateState = false)
+                    }
+                    _connectionState.value = ConnectionState.Error(
+                        message = e.message ?: "Connection failed",
+                        requiresRepair = false,
+                    )
+                    throw e
+                }
             }
         }
     }
 
     override suspend fun disconnect() {
         lifecycleMutex.withLock {
-            disconnectLocked(updateState = true)
+            withContext(NonCancellable + Dispatchers.IO) {
+                disconnectLocked(updateState = true)
+            }
         }
     }
 

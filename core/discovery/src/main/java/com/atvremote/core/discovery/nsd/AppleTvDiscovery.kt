@@ -12,8 +12,10 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -50,7 +52,7 @@ class AndroidNsdAppleTvDiscovery(
         }
         try {
             multicastLock?.acquire()
-        } catch (e: SecurityException) {
+        } catch (e: Exception) {
             Log.w(TAG, "Unable to acquire MulticastLock; missing CHANGE_WIFI_MULTICAST_STATE?", e)
         }
 
@@ -58,8 +60,11 @@ class AndroidNsdAppleTvDiscovery(
         val discoveredById = LinkedHashMap<String, DiscoveredAppleTv>()
         val serviceKeyToId = HashMap<String, String>()
         val activeServiceKeys = ConcurrentHashMap.newKeySet<String>()
+        val isClosed = AtomicBoolean(false)
+        val callbackLock = Any()
 
         fun emitSnapshot() {
+            if (isClosed.get()) return
             val sorted = synchronized(stateLock) {
                 discoveredById.values.toList()
             }.filterAndSort(includeNonAppleTv)
@@ -67,6 +72,7 @@ class AndroidNsdAppleTvDiscovery(
         }
 
         fun upsertDevice(serviceKey: String, device: DiscoveredAppleTv) {
+            if (isClosed.get()) return
             synchronized(stateLock) {
                 val previousId = serviceKeyToId.put(serviceKey, device.id)
                 if (previousId != null && previousId != device.id) {
@@ -81,6 +87,7 @@ class AndroidNsdAppleTvDiscovery(
         }
 
         fun removeByServiceKey(serviceKey: String) {
+            if (isClosed.get()) return
             val removed = synchronized(stateLock) {
                 val id = serviceKeyToId.remove(serviceKey) ?: return@synchronized false
                 val stillReferenced = serviceKeyToId.values.any { it == id }
@@ -96,11 +103,11 @@ class AndroidNsdAppleTvDiscovery(
         }
 
         // API 34+ concurrent ServiceInfoCallback state.
+        // Never shut down an Executor handed to NsdManager; asynchronous Binder replies
+        // can arrive after unregisterServiceInfoCallback() returns.
         val serviceInfoCallbacks = ConcurrentHashMap<String, NsdManager.ServiceInfoCallback>()
-        val callbackExecutor: ExecutorService? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            Executors.newSingleThreadExecutor { runnable ->
-                Thread(runnable, "atv-nsd-info").apply { isDaemon = true }
-            }
+        val callbackExecutor: Executor? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            SafeNsdCallbackExecutor(Dispatchers.IO.asExecutor(), isClosed)
         } else {
             null
         }
@@ -115,11 +122,12 @@ class AndroidNsdAppleTvDiscovery(
         val resolverJob = resolveChannel?.let { channel ->
             launch {
                 for (service in channel) {
+                    if (isClosed.get()) break
                     val serviceName = service.serviceName ?: continue
                     val serviceKey = normalizeServiceKey(serviceName)
                     if (!activeServiceKeys.contains(serviceKey)) continue
                     val resolved = resolveServiceCompat(nsdManager, service) ?: continue
-                    if (!activeServiceKeys.contains(serviceKey)) continue
+                    if (isClosed.get() || !activeServiceKeys.contains(serviceKey)) continue
                     val device = buildDiscoveredDevice(resolved, useHostAddressesApi = false) ?: continue
                     upsertDevice(serviceKey, device)
                 }
@@ -132,6 +140,7 @@ class AndroidNsdAppleTvDiscovery(
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (isClosed.get()) return
                 val serviceName = serviceInfo.serviceName ?: return
                 val serviceKey = normalizeServiceKey(serviceName)
                 activeServiceKeys.add(serviceKey)
@@ -140,35 +149,43 @@ class AndroidNsdAppleTvDiscovery(
                     val executor = callbackExecutor ?: return
                     val callback = object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                            if (isClosed.get()) return
                             Log.w(TAG, "ServiceInfoCallback registration failed for $serviceName: error=$errorCode")
                             serviceInfoCallbacks.remove(serviceKey, this)
                         }
 
                         override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
+                            if (isClosed.get()) return
                             if (!activeServiceKeys.contains(serviceKey)) return
                             val device = buildDiscoveredDevice(updatedInfo, useHostAddressesApi = true) ?: return
                             upsertDevice(serviceKey, device)
                         }
 
                         override fun onServiceLost() {
+                            if (isClosed.get()) return
                             activeServiceKeys.remove(serviceKey)
                             removeByServiceKey(serviceKey)
                         }
 
                         override fun onServiceInfoCallbackUnregistered() {
+                            if (isClosed.get()) return
                             serviceInfoCallbacks.remove(serviceKey, this)
                         }
                     }
 
-                    val previous = serviceInfoCallbacks.put(serviceKey, callback)
-                    if (previous != null) {
-                        runCatching { nsdManager.unregisterServiceInfoCallback(previous) }
+                    val previousToUnregister = synchronized(callbackLock) {
+                        if (isClosed.get()) return
+                        val previous = serviceInfoCallbacks.put(serviceKey, callback)
+                        try {
+                            nsdManager.registerServiceInfoCallback(serviceInfo, executor, callback)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Exception registering ServiceInfoCallback for $serviceName", e)
+                            serviceInfoCallbacks.remove(serviceKey, callback)
+                        }
+                        previous
                     }
-                    try {
-                        nsdManager.registerServiceInfoCallback(serviceInfo, executor, callback)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Exception registering ServiceInfoCallback for $serviceName", e)
-                        serviceInfoCallbacks.remove(serviceKey, callback)
+                    if (previousToUnregister != null) {
+                        runCatching { nsdManager.unregisterServiceInfoCallback(previousToUnregister) }
                     }
                 } else {
                     resolveChannel?.trySend(serviceInfo)
@@ -176,12 +193,16 @@ class AndroidNsdAppleTvDiscovery(
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                if (isClosed.get()) return
                 val serviceName = serviceInfo.serviceName ?: return
                 val serviceKey = normalizeServiceKey(serviceName)
                 activeServiceKeys.remove(serviceKey)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    serviceInfoCallbacks.remove(serviceKey)?.let { callback ->
+                    val callbackToUnregister = synchronized(callbackLock) {
+                        serviceInfoCallbacks.remove(serviceKey)
+                    }
+                    callbackToUnregister?.let { callback ->
                         runCatching { nsdManager.unregisterServiceInfoCallback(callback) }
                     }
                 }
@@ -204,31 +225,39 @@ class AndroidNsdAppleTvDiscovery(
 
         trySend(emptyList())
 
+        var discoveryStarted = false
         try {
             nsdManager.discoverServices(
                 COMPANION_LINK_SERVICE_TYPE,
                 NsdManager.PROTOCOL_DNS_SD,
                 discoveryListener,
             )
+            discoveryStarted = true
         } catch (e: Exception) {
             Log.e(TAG, "Exception starting NSD discovery", e)
             close(e)
         }
 
         awaitClose {
+            val callbacksToUnregister = synchronized(callbackLock) {
+                isClosed.set(true)
+                val callbacks = serviceInfoCallbacks.values.toList()
+                serviceInfoCallbacks.clear()
+                callbacks
+            }
+
             resolveChannel?.close()
             resolverJob?.cancel()
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val callbacks = serviceInfoCallbacks.values.toList()
-                serviceInfoCallbacks.clear()
-                callbacks.forEach { callback ->
+                callbacksToUnregister.forEach { callback ->
                     runCatching { nsdManager.unregisterServiceInfoCallback(callback) }
                 }
-                callbackExecutor?.shutdown()
             }
 
-            runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
+            if (discoveryStarted) {
+                runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
+            }
             runCatching {
                 if (multicastLock?.isHeld == true) {
                     multicastLock.release()
@@ -394,3 +423,25 @@ internal fun List<DiscoveredAppleTv>.filterAndSort(
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
                 .thenBy { it.id }
         )
+
+internal class SafeNsdCallbackExecutor(
+    private val delegate: Executor,
+    private val isClosed: AtomicBoolean,
+) : Executor {
+    override fun execute(command: Runnable) {
+        if (isClosed.get()) return
+        try {
+            delegate.execute {
+                if (!isClosed.get()) {
+                    try {
+                        command.run()
+                    } catch (_: Throwable) {
+                        // Never allow NSD callback errors to crash background threads.
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Never allow RejectedExecutionException or scheduling errors to kill NsdManager's HandlerThread.
+        }
+    }
+}

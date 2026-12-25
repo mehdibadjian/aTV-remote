@@ -12,14 +12,18 @@ import com.atvremote.core.protocol.companion.PairingException
 import com.atvremote.core.protocol.companion.RtiKeyboardCodec
 import com.atvremote.core.protocol.companion.TouchPhase
 import com.atvremote.core.protocol.opack.OpackInt
+import com.atvremote.core.protocol.opack.getBytes
 import com.atvremote.core.protocol.opack.getFloat
 import com.atvremote.core.protocol.opack.getInt
 import com.atvremote.core.protocol.opack.getString
 import com.atvremote.core.protocol.opack.opackDict
 import com.atvremote.core.protocol.tlv8.HapErrorCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
+import java.net.ServerSocket
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -36,6 +40,9 @@ class CompanionEndToEndTest {
             assertEquals(12, creds.rpId.length)
             assertEquals("iPhone17,1", server.lastPairedMetadata?.getString("model"))
             assertEquals("Test Phone", server.lastPairedMetadata?.getString("name"))
+            assertEquals(1L, server.lastM5PwTy)
+            assertEquals(6, server.lastPairedMetadata?.getBytes("wifiMAC")?.size)
+            assertEquals(6, server.lastPairedMetadata?.getBytes("mac")?.size)
 
             val client = CompanionClient()
             client.connect("127.0.0.1", server.port, creds, clientName = "Test Phone")
@@ -209,6 +216,32 @@ class CompanionEndToEndTest {
             }
             val state = client.connectionState.value
             assertTrue(state is ConnectionState.Error && state.requiresRepair)
+        }
+    }
+
+    @Test
+    fun `beginPairing propagates CancellationException and maps unreachable port to ConnectionFailed`(): Unit = runBlocking {
+        // Reserve and immediately close a port so connecting fails immediately.
+        val closedPort = ServerSocket(0).use { it.localPort }
+        assertFailsWith<PairingException.ConnectionFailed> {
+            PairSetupClient(requestTimeoutMs = 1_500L).beginPairing("127.0.0.1", closedPort)
+        }
+
+        // Open a silent socket server that never replies to M1, then cancel beginPairing.
+        ServerSocket(0).use { silentServer ->
+            var caught: Throwable? = null
+            val job = launch {
+                try {
+                    PairSetupClient(requestTimeoutMs = 10_000L).beginPairing("127.0.0.1", silentServer.localPort)
+                } catch (t: Throwable) {
+                    caught = t
+                    throw t
+                }
+            }
+            delay(150)
+            job.cancel()
+            job.join()
+            assertTrue(caught is CancellationException, "Expected CancellationException, got $caught")
         }
     }
 }

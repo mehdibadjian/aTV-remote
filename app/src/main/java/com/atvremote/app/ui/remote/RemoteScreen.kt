@@ -255,7 +255,7 @@ fun RemoteScreen(
 
     // ---- Modal Sheets & Dialogs ----
 
-    if (state.showDevicePicker) {
+    if (state.showDevicePicker && !state.pairingState.isActive) {
         DevicePickerSheet(
             pairedDevices = state.pairedDevices,
             discoveredDevices = state.discoveredDevices,
@@ -284,7 +284,7 @@ fun RemoteScreen(
         )
     }
 
-    if (state.showManualConnect) {
+    if (state.showManualConnect && !state.pairingState.isActive) {
         ManualConnectDialog(
             onConnect = { host, port, name -> viewModel.startManualPairing(host, port, name) },
             onDismiss = { viewModel.dismissManualConnect() },

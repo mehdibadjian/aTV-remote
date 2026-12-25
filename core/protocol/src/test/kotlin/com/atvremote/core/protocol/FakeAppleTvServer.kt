@@ -75,6 +75,9 @@ class FakeAppleTvServer(
     var lastPairedMetadata: OpackDict? = null
 
     @Volatile
+    var lastM5PwTy: Long? = null
+
+    @Volatile
     private var activeClientOutput: BufferedOutputStream? = null
 
     @Volatile
@@ -201,6 +204,7 @@ class FakeAppleTvServer(
                                 }
                             }
                             0x05 -> {
+                                lastM5PwTy = msg.getInt("_pwTy")
                                 val k = srpSessionKey ?: continue
                                 val encKey = HapCrypto.hkdfSha512(
                                     ikm = k,

@@ -631,7 +631,8 @@ class RemoteViewModel(
         pairingJob = viewModelScope.launch {
             try {
                 staleSession?.cancel()
-            } catch (_: Exception) {
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
                 // Ignore stale session cleanup error.
             }
 
@@ -651,14 +652,16 @@ class RemoteViewModel(
                 throw e
             } catch (e: PairingException) {
                 handlePairingFailure(e, host, port, isPinSubmission = false)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
                 _uiState.update {
                     it.copy(
                         pairingState = it.pairingState.copy(
                             isStarting = false,
                             isSubmitting = false,
                             needsRetrySession = true,
-                            errorMessage = e.message ?: "Could not start pairing with $deviceName",
+                            errorMessage = e.message?.takeIf { it.isNotBlank() }
+                                ?: "${e::class.java.simpleName}: Could not start pairing with $deviceName",
                         ),
                     )
                 }
@@ -762,7 +765,8 @@ class RemoteViewModel(
             } catch (e: PairingException) {
                 activePairingSession = null
                 handlePairingFailure(e, current.host, current.port, isPinSubmission = true)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
                 activePairingSession = null
                 _uiState.update {
                     it.copy(
@@ -770,7 +774,8 @@ class RemoteViewModel(
                             isSubmitting = false,
                             pin = "",
                             needsRetrySession = true,
-                            errorMessage = e.message ?: "Pairing failed. Try again.",
+                            errorMessage = e.message?.takeIf { it.isNotBlank() }
+                                ?: "${e::class.java.simpleName}: Pairing failed. Try again.",
                         ),
                     )
                 }
@@ -879,7 +884,8 @@ class RemoteViewModel(
             viewModelScope.launch {
                 try {
                     session.cancel()
-                } catch (_: Exception) {
+                } catch (e: Throwable) {
+                    if (e is VirtualMachineError) throw e
                     // Ignore cancel cleanup errors.
                 }
             }
