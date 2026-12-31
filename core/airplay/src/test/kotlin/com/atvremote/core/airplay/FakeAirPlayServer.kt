@@ -14,6 +14,8 @@ import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.math.BigInteger
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
@@ -21,6 +23,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class FakeAirPlayServer(
@@ -32,6 +35,7 @@ class FakeAirPlayServer(
     val model: String = "AppleTV14,1",
     var supportsPairPinStart: Boolean = true,
     var rejectBinaryPlistPlay: Boolean = false,
+    var rejectPhotoWith501: Boolean = false,
 ) : Closeable {
     enum class Mode {
         Open,
@@ -39,6 +43,7 @@ class FakeAirPlayServer(
         PersistentPinHap,
         TvOsTransientHap,
         TvOsPinRequiredHap,
+        TvOsPlayQueueHap,
     }
 
     data class RecordedRequest(
@@ -54,13 +59,23 @@ class FakeAirPlayServer(
     private val serverIdentity = HapCrypto.ed25519Generate()
     private val pairedClients = ConcurrentHashMap<String, ByteArray>()
     private val activeSockets = CopyOnWriteArrayList<Socket>()
+    private val activeEventServers = CopyOnWriteArrayList<ServerSocket>()
+    private val eventCseq = AtomicInteger(1)
 
     val port: Int get() = serverSocket.localPort
     val recordedRequests = CopyOnWriteArrayList<RecordedRequest>()
     val recordedClientNames = CopyOnWriteArrayList<String>()
+    val recordedCommands = CopyOnWriteArrayList<Map<String, Any?>>()
+    val recordedEventAcks = CopyOnWriteArrayList<String>()
 
     @Volatile
     var lastPlayedUrl: String? = null
+
+    @Volatile
+    var lastPlayQueueMediaType: String? = null
+
+    @Volatile
+    var lastCommandStreamId: String? = null
 
     @Volatile
     var lastPlayStartPosition: Double? = null
@@ -86,6 +101,15 @@ class FakeAirPlayServer(
     @Volatile
     var stopped: Boolean = false
 
+    @Volatile
+    var timingReplyValid: Boolean = false
+
+    @Volatile
+    var legacyPlaybackInfoCalls: Int = 0
+
+    @Volatile
+    var eventChannelConnected: Boolean = false
+
     private val acceptThread = thread(start = true, isDaemon = true, name = "FakeAirPlayServer-accept") {
         while (running.get()) {
             val client = try {
@@ -110,6 +134,36 @@ class FakeAirPlayServer(
         var clientEphPub: ByteArray? = null
         var serverCipher: HapControlCipher? = null
         var authenticated = (mode == Mode.Open)
+        var sessionSharedSecret: ByteArray? = null
+        var eventSocket: Socket? = null
+        var eventOut: OutputStream? = null
+        var eventIn: InputStream? = null
+        var eventCipher: HapControlCipher? = null
+        val eventLock = Any()
+
+        fun sendEvent(payload: Map<String, Any?>) {
+            val eOut = eventOut ?: return
+            val eIn = eventIn ?: return
+            val eCipher = eventCipher ?: return
+            val body = AirPlayPlistCodec.encodeBplistDict(payload)
+            val seq = eventCseq.getAndIncrement()
+            val reqBytes = (
+                "POST /event RTSP/1.0\r\n" +
+                    "CSeq: $seq\r\n" +
+                    "Server: AirTunes/690.10.2\r\n" +
+                    "Content-Type: application/x-apple-binary-plist\r\n" +
+                    "Content-Length: ${body.size}\r\n\r\n"
+                ).toByteArray(Charsets.US_ASCII) + body
+            synchronized(eventLock) {
+                eOut.write(eCipher.encrypt(reqBytes))
+                eOut.flush()
+                val ackReader = HttpStreamReader()
+                val ack = ackReader.readRequest(eIn, eCipher)
+                if (ack != null) {
+                    ack.header("CSeq")?.let { recordedEventAcks.add(it) }
+                }
+            }
+        }
 
         val reader = HttpStreamReader()
 
@@ -137,8 +191,164 @@ class FakeAirPlayServer(
 
                 var pendingUpgradeCipher: HapControlCipher? = null
 
-                val response: Pair<Int, Pair<Map<String, String>, ByteArray>> = when (pathOnly) {
-                    "/pair-pin-start" -> {
+                val response: Pair<Int, Pair<Map<String, String>, ByteArray>> = when {
+                    req.method == "SETUP" -> {
+                        if (!authenticated || mode != Mode.TvOsPlayQueueHap) {
+                            404 to (emptyMap<String, String>() to ByteArray(0))
+                        } else {
+                            val dict = AirPlayPlistCodec.decodePlistDict(req.body)
+                            if (dict.containsKey("streams")) {
+                                val respDict = mapOf(
+                                    "streams" to listOf(
+                                        mapOf(
+                                            "streamID" to 1L,
+                                            "type" to 130L,
+                                        ),
+                                    ),
+                                )
+                                200 to (
+                                    mapOf("Content-Type" to "application/x-apple-binary-plist") to
+                                        AirPlayPlistCodec.encodeBplistDict(respDict)
+                                    )
+                            } else {
+                                val timingPort = (dict["timingPort"] as? Number)?.toInt() ?: 0
+                                if (dict["timingProtocol"] == "NTP" && timingPort > 0) {
+                                    timingReplyValid = pingTimingServer(socket.inetAddress, timingPort)
+                                }
+                                val evServer = ServerSocket(0)
+                                activeEventServers.add(evServer)
+                                val shared = sessionSharedSecret ?: error("Missing session shared secret for SETUP")
+                                thread(start = true, isDaemon = true, name = "FakeAirPlayServer-events") {
+                                    try {
+                                        val accepted = evServer.accept()
+                                        accepted.tcpNoDelay = true
+                                        accepted.soTimeout = 3_000
+                                        activeSockets.add(accepted)
+                                        eventSocket = accepted
+                                        eventOut = accepted.getOutputStream()
+                                        eventIn = accepted.getInputStream()
+                                        eventCipher = HapControlCipher.fromEventsSharedSecret(shared, isServer = true)
+                                        eventChannelConnected = true
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                                val respDict = mapOf(
+                                    "eventPort" to evServer.localPort.toLong(),
+                                    "timingPort" to 0L,
+                                )
+                                200 to (
+                                    mapOf("Content-Type" to "application/x-apple-binary-plist") to
+                                        AirPlayPlistCodec.encodeBplistDict(respDict)
+                                    )
+                            }
+                        }
+                    }
+
+                    req.method == "RECORD" -> {
+                        if (!authenticated || mode != Mode.TvOsPlayQueueHap) {
+                            404 to (emptyMap<String, String>() to ByteArray(0))
+                        } else {
+                            200 to (emptyMap<String, String>() to ByteArray(0))
+                        }
+                    }
+
+                    req.method == "TEARDOWN" -> {
+                        200 to (emptyMap<String, String>() to ByteArray(0))
+                    }
+
+                    pathOnly == "/feedback" -> {
+                        if (!authenticated) 403 to (emptyMap<String, String>() to ByteArray(0))
+                        else 200 to (emptyMap<String, String>() to ByteArray(0))
+                    }
+
+                    pathOnly == "/command" -> {
+                        if (!authenticated || mode != Mode.TvOsPlayQueueHap) {
+                            404 to (emptyMap<String, String>() to ByteArray(0))
+                        } else {
+                            lastCommandStreamId = req.header("X-Apple-StreamID")
+                            val cmd = AirPlayPlistCodec.decodeEventPayload(req.body) ?: emptyMap()
+                            recordedCommands.add(cmd)
+                            when (cmd["type"] as? String) {
+                                "insertPlayQueueItem" -> {
+                                    val item = cmd["item"] as? Map<*, *>
+                                    lastPlayedUrl = item?.get("Content-Location") as? String
+                                    lastPlayQueueMediaType = item?.get("mediaType") as? String
+                                    stopped = false
+                                }
+                                "setRate" -> {
+                                    currentRate = (cmd["rate"] as? Number)?.toDouble() ?: 0.0
+                                    val stateName = if (currentRate > 0.01) "playing" else "paused"
+                                    runCatching {
+                                        sendEvent(
+                                            mapOf(
+                                                "type" to "playbackState",
+                                                "name" to stateName,
+                                                "params" to mapOf(
+                                                    "duration" to AirPlayPlistCodec.cmTime(durationSeconds),
+                                                    "position" to AirPlayPlistCodec.cmTime(currentPosition),
+                                                    "rate" to currentRate,
+                                                    "playbackLikelyToKeepUp" to true,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                }
+                                "seek" -> {
+                                    currentPosition = AirPlayPlistCodec.parseCmTimeSeconds(cmd["time"]) ?: 0.0
+                                    runCatching {
+                                        sendEvent(
+                                            mapOf(
+                                                "type" to "notification",
+                                                "name" to "timeJumped",
+                                                "position" to AirPlayPlistCodec.cmTime(currentPosition),
+                                            ),
+                                        )
+                                    }
+                                }
+                                "removePlayQueueItem" -> {
+                                    val item = cmd["item"] as? Map<*, *>
+                                    val removedUuid = item?.get("uuid") as? String
+                                    currentRate = 0.0
+                                    stopped = true
+                                    runCatching {
+                                        sendEvent(
+                                            mapOf(
+                                                "type" to "notification",
+                                                "name" to "itemRemoved",
+                                                "item" to mapOf("uuid" to removedUuid.orEmpty()),
+                                            ),
+                                        )
+                                    }
+                                }
+                                "playbackInfo" -> {
+                                    val msgId = (cmd["messageID"] as? Number)?.toLong() ?: 0L
+                                    val stateName = if (stopped) "stopped" else if (currentRate > 0.01) "playing" else "paused"
+                                    runCatching {
+                                        sendEvent(
+                                            mapOf(
+                                                "kind" to "response",
+                                                "messageID" to msgId,
+                                                "info" to mapOf(
+                                                    "playbackState" to stateName,
+                                                    "duration" to AirPlayPlistCodec.cmTime(durationSeconds),
+                                                    "position" to AirPlayPlistCodec.cmTime(currentPosition),
+                                                    "rate" to currentRate,
+                                                    "playbackLikelyToKeepUp" to true,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                }
+                                "stop" -> {
+                                    currentRate = 0.0
+                                    stopped = true
+                                }
+                            }
+                            200 to (emptyMap<String, String>() to ByteArray(0))
+                        }
+                    }
+
+                    pathOnly == "/pair-pin-start" -> {
                         if (!supportsPairPinStart) {
                             404 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
@@ -146,7 +356,7 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/pair-setup" -> {
+                    pathOnly == "/pair-setup" -> {
                         val tlv = Tlv8Codec.decode(req.body)
                         val state = tlv[TlvTag.State]?.firstOrNull()?.toInt()?.and(0xFF)
                         when (state) {
@@ -188,6 +398,7 @@ class FakeAirPlayServer(
                                     srpSessionKey = verify.sessionKeyK
                                     if (srpIsTransient) {
                                         authenticated = true
+                                        sessionSharedSecret = verify.sessionKeyK.copyOf()
                                         pendingUpgradeCipher = HapControlCipher.fromSharedSecret(verify.sessionKeyK, isServer = true)
                                     }
                                     val m4 = Tlv8Codec.encodeTags(
@@ -256,7 +467,7 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/pair-verify" -> {
+                    pathOnly == "/pair-verify" -> {
                         val tlv = Tlv8Codec.decode(req.body)
                         val state = tlv[TlvTag.State]?.firstOrNull()?.toInt()?.and(0xFF)
                         when (state) {
@@ -314,6 +525,7 @@ class FakeAirPlayServer(
                                     200 to (mapOf("Content-Type" to "application/x-apple-binary-tlv8") to err)
                                 } else {
                                     authenticated = true
+                                    sessionSharedSecret = shared.copyOf()
                                     pendingUpgradeCipher = HapControlCipher.fromSharedSecret(shared, isServer = true)
                                     val m4 = Tlv8Codec.encodeTags(TlvTag.State to byteArrayOf(0x04))
                                     200 to (mapOf("Content-Type" to "application/x-apple-binary-tlv8") to m4)
@@ -323,14 +535,20 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/info" -> {
-                        val isTvOsMode = mode == Mode.TvOsTransientHap || mode == Mode.TvOsPinRequiredHap
+                    pathOnly == "/info" -> {
+                        val isTvOsMode = mode == Mode.TvOsTransientHap ||
+                            mode == Mode.TvOsPinRequiredHap ||
+                            mode == Mode.TvOsPlayQueueHap
                         if (!authenticated && !isTvOsMode) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
-                            val features = if (isTvOsMode) 0x3C155FDE5A7FDFD5L else 0x1E5A7FFFF7L
+                            val features = when (mode) {
+                                Mode.TvOsPlayQueueHap -> 0x0003004000000200L
+                                Mode.TvOsTransientHap, Mode.TvOsPinRequiredHap -> 0x3C155FDE5A7FDFD5L
+                                else -> 0x1E5A7FFFF7L
+                            }
                             val statusFlags = when (mode) {
-                                Mode.TvOsTransientHap -> 0x4L
+                                Mode.TvOsTransientHap, Mode.TvOsPlayQueueHap -> 0x4L
                                 Mode.TvOsPinRequiredHap -> 0x18644L
                                 else -> 0L
                             }
@@ -350,7 +568,7 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/server-info" -> {
+                    pathOnly == "/server-info" -> {
                         if (!authenticated) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
@@ -372,7 +590,7 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/play" -> {
+                    pathOnly == "/play" -> {
                         if (!authenticated) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
@@ -397,9 +615,11 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/photo" -> {
+                    pathOnly == "/photo" -> {
                         if (!authenticated) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
+                        } else if (rejectPhotoWith501 || mode == Mode.TvOsPlayQueueHap) {
+                            501 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
                             lastPhotoBytes = req.body
                             lastPhotoAssetKey = req.header("X-Apple-AssetKey")
@@ -408,7 +628,7 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/rate" -> {
+                    pathOnly == "/rate" -> {
                         if (!authenticated) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
@@ -418,7 +638,7 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/scrub" -> {
+                    pathOnly == "/scrub" -> {
                         if (!authenticated) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else if (req.method == "POST") {
@@ -436,7 +656,7 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/stop" -> {
+                    pathOnly == "/stop" -> {
                         if (!authenticated) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
@@ -446,8 +666,9 @@ class FakeAirPlayServer(
                         }
                     }
 
-                    "/playback-info" -> {
-                        if (!authenticated) {
+                    pathOnly == "/playback-info" -> {
+                        legacyPlaybackInfoCalls++
+                        if (!authenticated || mode == Mode.TvOsPlayQueueHap) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
                             val xml = """
@@ -484,9 +705,35 @@ class FakeAirPlayServer(
         } finally {
             activeSockets.remove(socket)
             try {
+                eventSocket?.close()
+            } catch (_: Exception) {
+            }
+            try {
                 socket.close()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun pingTimingServer(address: java.net.InetAddress, port: Int): Boolean {
+        return try {
+            DatagramSocket().use { udp ->
+                udp.soTimeout = 1_000
+                val req = ByteArray(32).apply {
+                    this[0] = 0x80.toByte()
+                    this[1] = 0x52.toByte()
+                    for (i in 24..31) this[i] = (i * 3).toByte()
+                }
+                udp.send(DatagramPacket(req, req.size, address, port))
+                val respBuf = ByteArray(64)
+                val respPacket = DatagramPacket(respBuf, respBuf.size)
+                udp.receive(respPacket)
+                respPacket.length == 32 &&
+                    respBuf[1] == 0xD3.toByte() &&
+                    respBuf.copyOfRange(8, 16).contentEquals(req.copyOfRange(24, 32))
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -505,6 +752,7 @@ class FakeAirPlayServer(
             404 -> "Not Found"
             415 -> "Unsupported Media Type"
             470 -> "Connection Authorization Required"
+            501 -> "Not Implemented"
             else -> "Error"
         }
         val sb = StringBuilder()
@@ -535,6 +783,13 @@ class FakeAirPlayServer(
 
     override fun close() {
         running.set(false)
+        activeEventServers.forEach {
+            try {
+                it.close()
+            } catch (_: Exception) {
+            }
+        }
+        activeEventServers.clear()
         activeSockets.forEach {
             try {
                 it.close()

@@ -360,7 +360,7 @@ object RtiKeyboardCodec {
 
                 return when (type) {
                     0x0 -> when (info) {
-                        0x0 -> PlistValue.Null
+                        0x0, 0xF -> PlistValue.Null
                         0x8 -> PlistValue.Bool(false)
                         0x9 -> PlistValue.Bool(true)
                         else -> throw IllegalArgumentException("Unsupported bplist00 simple marker: 0x${marker.toString(16)}")
@@ -395,12 +395,17 @@ object RtiKeyboardCodec {
                         requireBounds(bytes, start, byteLen)
                         PlistValue.Str(String(bytes, start, byteLen, Charsets.UTF_16BE))
                     }
+                    0x7 -> {
+                        val (len, start) = readLength(info, pos)
+                        requireBounds(bytes, start, len)
+                        PlistValue.Str(String(bytes, start, len, Charsets.UTF_8))
+                    }
                     0x8 -> {
                         val uidLen = info + 1
                         requireBounds(bytes, pos, uidLen)
                         PlistValue.Uid(readBeUnsignedLong(bytes, pos, uidLen))
                     }
-                    0xA -> {
+                    0xA, 0xC -> {
                         val (count, start) = readLength(info, pos)
                         requireBounds(bytes, start, count * objectRefSize)
                         val items = ArrayList<PlistValue>(count)

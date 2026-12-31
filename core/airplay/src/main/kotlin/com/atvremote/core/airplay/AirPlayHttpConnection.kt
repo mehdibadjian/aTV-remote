@@ -13,6 +13,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -71,6 +72,12 @@ class AirPlayHttpConnection : Closeable {
     val isClosed: Boolean
         get() = socket?.let { it.isClosed || !it.isConnected } ?: true
 
+    val localHostAddress: String?
+        get() = socket?.localAddress?.hostAddress
+
+    val localInetAddress: InetAddress?
+        get() = socket?.localAddress
+
     suspend fun connect(
         host: String,
         port: Int,
@@ -110,29 +117,52 @@ class AirPlayHttpConnection : Closeable {
         body: ByteArray = ByteArray(0),
         protocol: String = "HTTP/1.1",
     ): AirPlayHttpResponse = requestMutex.withLock {
-        withContext(Dispatchers.IO) {
-            val out = output ?: throw AirPlayException.ConnectionFailed("AirPlay HTTP connection is not open")
-            val inp = input ?: throw AirPlayException.ConnectionFailed("AirPlay HTTP connection is not open")
+        executeRequest(method, path, headers, body, protocol)
+    }
 
-            try {
-                val rawRequest = buildRequestBytes(method, path, headers, body, protocol)
-                val activeCipher = cipher
-                val wireBytes = activeCipher?.encrypt(rawRequest) ?: rawRequest
-                out.write(wireBytes)
-                out.flush()
+    suspend fun tryRequest(
+        method: String,
+        path: String,
+        headers: Map<String, String> = emptyMap(),
+        body: ByteArray = ByteArray(0),
+        protocol: String = "HTTP/1.1",
+    ): AirPlayHttpResponse? {
+        if (!requestMutex.tryLock()) return null
+        return try {
+            executeRequest(method, path, headers, body, protocol)
+        } finally {
+            requestMutex.unlock()
+        }
+    }
 
-                readResponse(inp, method)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: AirPlayException) {
-                throw e
-            } catch (e: InvalidCipherTextException) {
-                throw AirPlayException.ProtocolError("HAP control decryption failed: ${e.message}", e)
-            } catch (e: IOException) {
-                throw AirPlayException.ConnectionFailed("AirPlay HTTP I/O error: ${e.message}", e)
-            } catch (e: Exception) {
-                throw AirPlayException.ProtocolError("AirPlay HTTP protocol error: ${e.message}", e)
-            }
+    private suspend fun executeRequest(
+        method: String,
+        path: String,
+        headers: Map<String, String>,
+        body: ByteArray,
+        protocol: String,
+    ): AirPlayHttpResponse = withContext(Dispatchers.IO) {
+        val out = output ?: throw AirPlayException.ConnectionFailed("AirPlay HTTP connection is not open")
+        val inp = input ?: throw AirPlayException.ConnectionFailed("AirPlay HTTP connection is not open")
+
+        try {
+            val rawRequest = buildRequestBytes(method, path, headers, body, protocol)
+            val activeCipher = cipher
+            val wireBytes = activeCipher?.encrypt(rawRequest) ?: rawRequest
+            out.write(wireBytes)
+            out.flush()
+
+            readResponse(inp, method)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AirPlayException) {
+            throw e
+        } catch (e: InvalidCipherTextException) {
+            throw AirPlayException.ProtocolError("HAP control decryption failed: ${e.message}", e)
+        } catch (e: IOException) {
+            throw AirPlayException.ConnectionFailed("AirPlay HTTP I/O error: ${e.message}", e)
+        } catch (e: Exception) {
+            throw AirPlayException.ProtocolError("AirPlay HTTP protocol error: ${e.message}", e)
         }
     }
 
@@ -176,7 +206,7 @@ class AirPlayHttpConnection : Closeable {
         val hasHost = headers.keys.any { it.equals("Host", ignoreCase = true) }
         val hasContentLength = headers.keys.any { it.equals("Content-Length", ignoreCase = true) }
 
-        if (!hasHost && remoteHost.isNotEmpty()) {
+        if (!hasHost && remoteHost.isNotEmpty() && protocol.startsWith("HTTP/", ignoreCase = true)) {
             sb.append("Host: ").append(remoteHost).append(':').append(remotePort).append("\r\n")
         }
         for ((k, v) in headers) {

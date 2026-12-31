@@ -8,9 +8,13 @@ import java.io.ByteArrayInputStream
 import java.util.Base64
 import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.math.roundToLong
 
 object AirPlayPlistCodec {
     private val BPLIST_MAGIC = "bplist00".toByteArray(Charsets.US_ASCII)
+    private const val CM_TIME_VALID = 1L
+    private const val CM_TIME_DISALLOWED_FLAGS = 4L or 8L or 16L
+    private const val MAX_CM_TIME_SECONDS = 30.0 * 24.0 * 3600.0
 
     fun encodePlayBplist(contentLocation: String, startPosition: Double): ByteArray {
         val dict = LinkedHashMap<String, PlistValue>(2).apply {
@@ -26,6 +30,117 @@ object AirPlayPlistCodec {
             append("Start-Position: ").append(String.format(Locale.US, "%.6f", startPosition)).append('\n')
         }
         return text.toByteArray(Charsets.UTF_8)
+    }
+
+    fun encodeBplistDict(map: Map<String, Any?>): ByteArray =
+        RtiKeyboardCodec.encodeBplist(toPlistDict(map))
+
+    fun encodeCommandEnvelope(command: Map<String, Any?>): ByteArray {
+        val inner = encodeBplistDict(command)
+        return encodeBplistDict(
+            mapOf("params" to mapOf("data" to inner)),
+        )
+    }
+
+    fun cmTime(seconds: Double): Map<String, Any> {
+        val safeSeconds = if (seconds.isFinite()) seconds.coerceAtLeast(0.0) else 0.0
+        return linkedMapOf(
+            "value" to (safeSeconds * 1000.0).roundToLong(),
+            "timescale" to 1000L,
+            "flags" to CM_TIME_VALID,
+            "epoch" to 0L,
+        )
+    }
+
+    fun invalidCmTime(): Map<String, Any> = linkedMapOf(
+        "value" to 0L,
+        "timescale" to 0L,
+        "flags" to 0L,
+        "epoch" to 0L,
+    )
+
+    fun parseCmTimeSeconds(raw: Any?): Double? {
+        val map = raw as? Map<*, *> ?: return null
+        val flags = map["flags"].asLongOrNull() ?: return null
+        if ((flags and CM_TIME_VALID) == 0L || (flags and CM_TIME_DISALLOWED_FLAGS) != 0L) {
+            return null
+        }
+        val value = map["value"].asDoubleOrNull() ?: return null
+        val timescale = map["timescale"].asDoubleOrNull() ?: return null
+        if (timescale <= 0.0) return null
+        val seconds = value / timescale
+        if (!seconds.isFinite() || seconds < 0.0 || seconds > MAX_CM_TIME_SECONDS) {
+            return null
+        }
+        return seconds
+    }
+
+    fun decodeEventPayload(bytes: ByteArray): Map<String, Any?>? {
+        if (bytes.isEmpty()) return null
+        val outer = decodePlistDict(bytes)
+        val nestedData = (outer["params"] as? Map<*, *>)?.get("data") as? ByteArray
+        return if (nestedData != null && nestedData.isNotEmpty()) {
+            decodePlistDict(nestedData)
+        } else {
+            outer
+        }
+    }
+
+    fun applyPlayQueueEvent(event: Map<String, Any?>, current: AirPlayPlaybackInfo): AirPlayPlaybackInfo {
+        val kind = event["kind"] as? String
+        if (kind == "response") {
+            val info = event["info"] as? Map<*, *> ?: return current
+            return mergePlaybackInfoDict(info, current)
+        }
+
+        val type = event["type"] as? String
+        val name = (event["name"] as? String)?.lowercase(Locale.US)
+        return when (type) {
+            "playbackState" -> {
+                val params = event["params"] as? Map<*, *>
+                val merged = if (params != null) mergePlaybackInfoDict(params, current) else current
+                val explicitRate = params?.get("rate").asDoubleOrNull()
+                when (name) {
+                    "playing" -> merged.copy(
+                        rate = explicitRate ?: if (merged.rate > 0.01) merged.rate else 1.0,
+                        readyToPlay = true,
+                        playbackBufferEmpty = false,
+                    )
+                    "paused" -> merged.copy(
+                        rate = 0.0,
+                        readyToPlay = true,
+                    )
+                    "stopped", "ended" -> merged.copy(
+                        rate = 0.0,
+                        readyToPlay = false,
+                    )
+                    "readytoplay" -> merged.copy(readyToPlay = true)
+                    "loading" -> merged.copy(playbackBufferEmpty = true)
+                    else -> merged
+                }
+            }
+            "notification" -> {
+                var next = current
+                parseCmTimeSeconds(event["position"])?.let { pos ->
+                    next = next.copy(positionSeconds = pos)
+                }
+                when (name) {
+                    "itemplayedtoend", "itemremoved" -> {
+                        next = next.copy(rate = 0.0, readyToPlay = false)
+                    }
+                    "playbacklikelytokeepup" -> {
+                        event["value"].asBooleanOrNull()?.let { likely ->
+                            next = next.copy(
+                                playbackLikelyToKeepUp = likely,
+                                playbackBufferEmpty = !likely,
+                            )
+                        }
+                    }
+                }
+                next
+            }
+            else -> current
+        }
     }
 
     fun decodePlistDict(bytes: ByteArray): Map<String, Any?> {
@@ -122,6 +237,129 @@ object AirPlayPlistCodec {
             result[key] = value
         }
         return result
+    }
+
+    private fun mergePlaybackInfoDict(info: Map<*, *>, base: AirPlayPlaybackInfo): AirPlayPlaybackInfo {
+        var next = base
+        val rawDuration = info["duration"]
+        val parsedDuration = parseCmTimeSeconds(rawDuration)
+        if (parsedDuration != null) {
+            next = next.copy(durationSeconds = parsedDuration)
+        } else if (isCmTimeUnbounded(rawDuration)) {
+            next = next.copy(durationSeconds = 0.0)
+        } else {
+            rawDuration.asDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                next = next.copy(durationSeconds = it)
+            }
+        }
+
+        val rawPosition = info["position"]
+        val parsedPosition = parseCmTimeSeconds(rawPosition)
+        if (parsedPosition != null) {
+            next = next.copy(positionSeconds = parsedPosition)
+        } else {
+            rawPosition.asDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                next = next.copy(positionSeconds = it)
+            }
+        }
+
+        val explicitRate = info["rate"].asDoubleOrNull()?.takeIf { it.isFinite() }
+        if (explicitRate != null) {
+            next = next.copy(rate = explicitRate)
+        }
+
+        val stateName = (info["playbackState"] as? String)?.lowercase(Locale.US)
+        when (stateName) {
+            "playing" -> next = next.copy(
+                rate = explicitRate ?: if (next.rate > 0.01) next.rate else 1.0,
+                readyToPlay = true,
+            )
+            "paused" -> next = next.copy(
+                rate = 0.0,
+                readyToPlay = true,
+            )
+            "stopped", "ended" -> next = next.copy(
+                rate = 0.0,
+                readyToPlay = false,
+            )
+            "readytoplay" -> next = next.copy(readyToPlay = true)
+        }
+
+        info["playbackLikelyToKeepUp"].asBooleanOrNull()?.let { likely ->
+            next = next.copy(
+                playbackLikelyToKeepUp = likely,
+                playbackBufferEmpty = !likely,
+            )
+        }
+        info["playbackBufferEmpty"].asBooleanOrNull()?.let { empty ->
+            next = next.copy(playbackBufferEmpty = empty)
+        }
+        info["readyToPlay"].asBooleanOrNull()?.let { ready ->
+            next = next.copy(readyToPlay = ready)
+        }
+        return next
+    }
+
+    private fun isCmTimeUnbounded(raw: Any?): Boolean {
+        val map = raw as? Map<*, *> ?: return false
+        val flags = map["flags"].asLongOrNull() ?: return false
+        return (flags and (4L or 16L)) != 0L
+    }
+
+    private fun toPlistDict(map: Map<*, *>): PlistValue.Dict {
+        val entries = LinkedHashMap<String, PlistValue>(map.size)
+        for ((k, v) in map) {
+            val key = k as? String
+                ?: throw AirPlayException.ProtocolError("Plist dictionary key must be String, got ${k?.let { it::class.simpleName }}")
+            entries[key] = toPlistValue(v)
+        }
+        return PlistValue.Dict(entries)
+    }
+
+    private fun toPlistValue(value: Any?): PlistValue = when (value) {
+        null -> PlistValue.Null
+        is PlistValue -> value
+        is Boolean -> PlistValue.Bool(value)
+        is Byte -> PlistValue.IntVal(value.toLong())
+        is Short -> PlistValue.IntVal(value.toLong())
+        is Int -> PlistValue.IntVal(value.toLong())
+        is Long -> PlistValue.IntVal(value)
+        is Float -> PlistValue.Real(value.toDouble())
+        is Double -> PlistValue.Real(value)
+        is ByteArray -> PlistValue.Data(value)
+        is String -> PlistValue.Str(value)
+        is List<*> -> PlistValue.Arr(value.map(::toPlistValue))
+        is Map<*, *> -> toPlistDict(value)
+        else -> throw AirPlayException.ProtocolError("Unsupported plist value type: ${value::class.simpleName}")
+    }
+
+    private fun Any?.asLongOrNull(): Long? = when (this) {
+        is Long -> this
+        is Int -> this.toLong()
+        is Short -> this.toLong()
+        is Byte -> this.toLong()
+        is Number -> this.toLong()
+        is String -> this.toLongOrNull()
+        else -> null
+    }
+
+    private fun Any?.asDoubleOrNull(): Double? = when (this) {
+        is Double -> this
+        is Float -> this.toDouble()
+        is Number -> this.toDouble()
+        is String -> this.toDoubleOrNull()
+        else -> null
+    }
+
+    private fun Any?.asBooleanOrNull(): Boolean? = when (this) {
+        is Boolean -> this
+        is Number -> this.toLong() != 0L
+        is String -> when {
+            this.equals("true", ignoreCase = true) || this == "1" -> true
+            this.equals("false", ignoreCase = true) || this == "0" -> false
+            else -> null
+        }
+        else -> null
     }
 
     private fun tryDecodeDictOrNull(bytes: ByteArray): Map<String, Any?>? {

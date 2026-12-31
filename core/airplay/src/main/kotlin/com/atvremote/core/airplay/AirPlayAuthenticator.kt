@@ -16,6 +16,24 @@ import kotlinx.coroutines.withContext
 import org.bouncycastle.crypto.InvalidCipherTextException
 import java.util.UUID
 
+data class HapSessionAuth(
+    val controlCipher: HapControlCipher,
+    val sharedSecret: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean =
+        this === other || (
+            other is HapSessionAuth &&
+                controlCipher == other.controlCipher &&
+                sharedSecret.contentEquals(other.sharedSecret)
+            )
+
+    override fun hashCode(): Int {
+        var result = controlCipher.hashCode()
+        result = 31 * result + sharedSecret.contentHashCode()
+        return result
+    }
+}
+
 object AirPlayAuthenticator {
     private const val USER_AGENT = "AirPlay/320.20"
     private const val CONTENT_TYPE_OCTET_STREAM = "application/octet-stream"
@@ -24,7 +42,13 @@ object AirPlayAuthenticator {
         conn: AirPlayHttpConnection,
         pin: String = "3939",
         clientName: String = "aTV Remote",
-    ): HapControlCipher {
+    ): HapControlCipher = performTransientPairSetupSession(conn, pin, clientName).controlCipher
+
+    suspend fun performTransientPairSetupSession(
+        conn: AirPlayHttpConnection,
+        pin: String = "3939",
+        clientName: String = "aTV Remote",
+    ): HapSessionAuth {
         val headers = mapOf(
             "X-Apple-HKP" to "4",
             "User-Agent" to USER_AGENT,
@@ -74,7 +98,11 @@ object AirPlayAuthenticator {
             throw AirPlayException.InvalidPin("Server SRP proof mismatch during transient Pair-Setup")
         }
 
-        return HapControlCipher.fromSharedSecret(srpResult.sessionKeyK)
+        val secret = srpResult.sessionKeyK.copyOf()
+        return HapSessionAuth(
+            controlCipher = HapControlCipher.fromSharedSecret(secret),
+            sharedSecret = secret,
+        )
     }
 
     suspend fun beginPersistentPinPairing(
@@ -136,7 +164,12 @@ object AirPlayAuthenticator {
     suspend fun performPairVerify(
         conn: AirPlayHttpConnection,
         credentials: HapCredentials,
-    ): HapControlCipher {
+    ): HapControlCipher = performPairVerifySession(conn, credentials).controlCipher
+
+    suspend fun performPairVerifySession(
+        conn: AirPlayHttpConnection,
+        credentials: HapCredentials,
+    ): HapSessionAuth {
         val headers = mapOf(
             "X-Apple-HKP" to "3",
             "User-Agent" to USER_AGENT,
@@ -226,7 +259,11 @@ object AirPlayAuthenticator {
             throw AirPlayException.ProtocolError("Unexpected Pair-Verify M4 state: $m4State")
         }
 
-        return HapControlCipher.fromSharedSecret(sharedSecret)
+        val secret = sharedSecret.copyOf()
+        return HapSessionAuth(
+            controlCipher = HapControlCipher.fromSharedSecret(secret),
+            sharedSecret = secret,
+        )
     }
 
     private class ActivePinSession(

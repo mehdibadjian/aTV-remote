@@ -146,6 +146,7 @@ class AirPlayViewModel(
 
     private var pendingCastAction: PendingCastAction? = null
     private val photoAssetKeys = HashMap<String, String>()
+    private var putPhotoFallbackActive = false
     private var lastSyncedRemoteState: Pair<String?, Boolean>? = null
     private var syncedFromRemoteDemo = false
 
@@ -464,6 +465,7 @@ class AirPlayViewModel(
         pinPairingJob?.cancel()
         cancelStalePinSessionAsync()
         pendingCastAction = null
+        putPhotoFallbackActive = false
 
         val prevController = detachController()
         val demoController = demoControllerFactory()
@@ -548,6 +550,7 @@ class AirPlayViewModel(
         pinPairingJob = null
         cancelStalePinSessionAsync()
         pendingCastAction = null
+        putPhotoFallbackActive = false
 
         val wasDemo = _uiState.value.isDemoMode
         val controller = detachController()
@@ -588,6 +591,7 @@ class AirPlayViewModel(
         castJob?.cancel()
         pinPairingJob?.cancel()
         cancelStalePinSessionAsync()
+        putPhotoFallbackActive = false
 
         val previousController = detachController()
         val newController = controllerFactory()
@@ -813,9 +817,12 @@ class AirPlayViewModel(
                 subtitle = "Local photo",
                 kind = AirPlayMediaKind.Photo,
             ) { controller ->
-                releaseLocalMediaServerAsync(closeServer = false)
-                val jpegBytes = loadPhotoBytesSafely(selection.uriString)
-                controller.castPhoto(jpegBytes, assetKey, _uiState.value.photoTransition)
+                castPhotoWithFallback(
+                    controller = controller,
+                    uriString = selection.uriString,
+                    displayName = selection.displayName,
+                    assetKey = assetKey,
+                )
             }
             return
         }
@@ -848,11 +855,19 @@ class AirPlayViewModel(
                 val previousToken = activeMediaToken
                 val newToken = server.register(source)
                 activeMediaToken = newToken
+                try {
+                    val streamUrl = server.buildUrl(lanIp, newToken)
+                    controller.playUrl(streamUrl)
+                } catch (t: Throwable) {
+                    server.unregister(newToken)
+                    if (activeMediaToken == newToken) {
+                        activeMediaToken = previousToken
+                    }
+                    throw t
+                }
                 if (previousToken != null && previousToken != newToken) {
                     server.unregister(previousToken)
                 }
-                val streamUrl = server.buildUrl(lanIp, newToken)
-                controller.playUrl(streamUrl)
             }
         }
     }
@@ -887,9 +902,12 @@ class AirPlayViewModel(
             subtitle = "Photo ${index + 1} of ${queue.size}",
             kind = AirPlayMediaKind.Photo,
         ) { controller ->
-            releaseLocalMediaServerAsync(closeServer = false)
-            val jpegBytes = loadPhotoBytesSafely(item.uriString)
-            controller.castPhoto(jpegBytes, assetKey, _uiState.value.photoTransition)
+            castPhotoWithFallback(
+                controller = controller,
+                uriString = item.uriString,
+                displayName = item.displayName,
+                assetKey = assetKey,
+            )
         }
     }
 
@@ -1758,6 +1776,66 @@ class AirPlayViewModel(
         }
     }
 
+    private suspend fun castPhotoWithFallback(
+        controller: AirPlayController,
+        uriString: String,
+        displayName: String,
+        assetKey: String,
+    ) {
+        val serverInfo = (_uiState.value.connectionState as? AirPlayConnectionState.Connected)?.serverInfo
+        val skipPutPhoto = !_uiState.value.isDemoMode &&
+            (putPhotoFallbackActive || (serverInfo != null && serverInfo.features != 0L && !serverInfo.supportsPhoto))
+        if (skipPutPhoto) {
+            castPhotoAsStillVideo(controller, uriString, displayName)
+            return
+        }
+
+        releaseLocalMediaServerAsync(closeServer = false)
+        val jpegBytes = loadPhotoBytesSafely(uriString)
+        try {
+            controller.castPhoto(jpegBytes, assetKey, _uiState.value.photoTransition)
+        } catch (e: AirPlayException.HttpError) {
+            if (!_uiState.value.isDemoMode && e.statusCode in PHOTO_FALLBACK_STATUS_CODES) {
+                putPhotoFallbackActive = true
+                castPhotoAsStillVideo(controller, uriString, displayName)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun castPhotoAsStillVideo(
+        controller: AirPlayController,
+        uriString: String,
+        displayName: String,
+    ) {
+        val lanIp = lanAddressResolver.resolveLanIpv4()
+            ?: throw IllegalStateException(
+                "Unable to determine phone Wi-Fi IP address. Connect to the same Wi-Fi network as your Apple TV.",
+            )
+        val source = localMediaBridge.createStillPhotoVideoSource(
+            uriString = uriString,
+            displayName = displayName,
+        )
+        val server = ensureMediaServerStarted()
+        val previousToken = activeMediaToken
+        val newToken = server.register(source)
+        activeMediaToken = newToken
+        try {
+            val streamUrl = server.buildUrl(lanIp, newToken)
+            controller.playUrl(streamUrl)
+        } catch (t: Throwable) {
+            server.unregister(newToken)
+            if (activeMediaToken == newToken) {
+                activeMediaToken = previousToken
+            }
+            throw t
+        }
+        if (previousToken != null && previousToken != newToken) {
+            server.unregister(previousToken)
+        }
+    }
+
     private suspend fun loadPhotoBytesSafely(uriString: String): ByteArray {
         return try {
             localMediaBridge.loadPhotoAsJpeg(uriString)
@@ -1903,5 +1981,6 @@ class AirPlayViewModel(
 
     companion object {
         const val DEFAULT_AIRPLAY_PORT = 7000
+        private val PHOTO_FALLBACK_STATUS_CODES = setOf(404, 405, 500, 501)
     }
 }

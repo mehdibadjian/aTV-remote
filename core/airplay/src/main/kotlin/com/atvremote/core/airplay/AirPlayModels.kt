@@ -52,6 +52,12 @@ data class AirPlayServerInfo(
     val passwordRequired: Boolean
         get() = hasBit(statusFlags, 7)
 
+    val supportsPhoto: Boolean
+        get() = features == 0L || hasBit(features, 1)
+
+    val supportsAirPlay2PlayQueue: Boolean
+        get() = hasBit(features, 38) || hasBit(features, 48)
+
     private fun hasBit(mask: Long, bit: Int): Boolean =
         ((mask ushr bit) and 1L) == 1L
 }

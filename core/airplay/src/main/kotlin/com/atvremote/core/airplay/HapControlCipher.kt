@@ -132,5 +132,29 @@ class HapControlCipher(
                 HapControlCipher(writeKey32 = clientWriteKey, readKey32 = clientReadKey)
             }
         }
+
+        fun fromEventsSharedSecret(sharedSecret: ByteArray, isServer: Boolean = false): HapControlCipher {
+            require(sharedSecret.isNotEmpty()) { "sharedSecret must not be empty" }
+            val salt = "Events-Salt".toByteArray(Charsets.UTF_8)
+            // Receiver writes with Events-Write-Encryption-Key, so client writes with
+            // Events-Read-Encryption-Key and reads with Events-Write-Encryption-Key.
+            val clientWriteKey = HapCrypto.hkdfSha512(
+                ikm = sharedSecret,
+                salt = salt,
+                info = "Events-Read-Encryption-Key".toByteArray(Charsets.UTF_8),
+                length = 32,
+            )
+            val clientReadKey = HapCrypto.hkdfSha512(
+                ikm = sharedSecret,
+                salt = salt,
+                info = "Events-Write-Encryption-Key".toByteArray(Charsets.UTF_8),
+                length = 32,
+            )
+            return if (isServer) {
+                HapControlCipher(writeKey32 = clientReadKey, readKey32 = clientWriteKey)
+            } else {
+                HapControlCipher(writeKey32 = clientWriteKey, readKey32 = clientReadKey)
+            }
+        }
     }
 }

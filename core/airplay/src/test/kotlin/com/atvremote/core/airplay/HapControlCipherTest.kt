@@ -65,4 +65,25 @@ class HapControlCipherTest {
             server.decryptAll(encrypted)
         }
     }
+
+    @Test
+    fun `events channel cipher uses inverted read-write HKDF keys distinct from control channel`() {
+        val secret = HapCrypto.randomBytes(32)
+        val eventClient = HapControlCipher.fromEventsSharedSecret(secret, isServer = false)
+        val eventServer = HapControlCipher.fromEventsSharedSecret(secret, isServer = true)
+        val controlClient = HapControlCipher.fromSharedSecret(secret, isServer = false)
+
+        val serverPush = "POST /event RTSP/1.0\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        val clientAck = "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+
+        val encryptedPush = eventServer.encrypt(serverPush)
+        assertContentEquals(serverPush, eventClient.decryptAll(encryptedPush))
+
+        val encryptedAck = eventClient.encrypt(clientAck)
+        assertContentEquals(clientAck, eventServer.decryptAll(encryptedAck))
+
+        assertFailsWith<InvalidCipherTextException> {
+            controlClient.decryptAll(encryptedPush)
+        }
+    }
 }

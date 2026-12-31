@@ -612,6 +612,138 @@ class AirPlayViewModelTest {
         assertFalse(vm.uiState.value.isCastingBusy)
     }
 
+    @Test
+    fun castPhoto_fallsBackToStillVideoMp4OnHttp501AndSkipsPutPhotoOnNextPhoto() = runTest(testDispatcher) {
+        val store = InMemoryPairedDeviceStore()
+        val discovery = FakeAirPlayDiscovery()
+        val bridge = FakeLocalMediaBridge()
+        var photoCalls = 0
+        val controller = FakeAirPlayController(
+            onConnect = { _, _, _ ->
+                // features == 0L so ViewModel tries PUT /photo first.
+                AirPlayServerInfo(deviceId = "AA:BB:CC:DD:EE:FF", name = "Living Room", features = 0L)
+            },
+            onCastPhoto = {
+                photoCalls++
+                throw AirPlayException.HttpError(501, "PUT /photo failed with HTTP 501 Not Implemented")
+            },
+        )
+        var createdServer: LocalMediaHttpServer? = null
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = discovery,
+            pairedDeviceStore = store,
+            localMediaBridge = bridge,
+            lanAddressResolver = FakeLanAddressResolver("192.168.101.38"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+            mediaServerFactory = {
+                LocalMediaHttpServer(bindAddress = "127.0.0.1", port = 0).also {
+                    createdServer = it
+                }
+            },
+        )
+
+        try {
+            vm.selectReceiver(sampleDiscoveredAirPlay("aabbccddeeff", "Living Room", "192.168.101.10"))
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.isConnected)
+
+            vm.onPhotosPicked(
+                listOf(
+                    PhotoSlideItem("content://photos/1", "One.jpg"),
+                    PhotoSlideItem("content://photos/2", "Two.jpg"),
+                ),
+            )
+            vm.castPhotoAt(0)
+            awaitCondition { controller.playedUrls.size == 1 && !vm.uiState.value.isCastingBusy }
+
+            assertEquals(1, photoCalls)
+            assertEquals(1, bridge.stillVideoCalls.size)
+            assertEquals("One.jpg", bridge.stillVideoCalls.first().second)
+            assertEquals(1, controller.playedUrls.size)
+            assertTrue(controller.playedUrls[0].startsWith("http://192.168.101.38:"))
+            assertTrue(controller.playedUrls[0].endsWith("/One.mp4"))
+            assertEquals(AirPlayMediaKind.Photo, vm.uiState.value.nowCastingKind)
+            assertEquals("One.jpg", vm.uiState.value.nowCastingTitle)
+            assertNull(vm.uiState.value.errorMessage)
+            assertFalse(vm.uiState.value.isCastingBusy)
+
+            // Next photo should go straight to still-frame MP4 without calling PUT /photo again.
+            vm.nextPhoto()
+            awaitCondition { controller.playedUrls.size == 2 && !vm.uiState.value.isCastingBusy }
+
+            assertEquals(1, photoCalls)
+            assertEquals(2, bridge.stillVideoCalls.size)
+            assertEquals(2, controller.playedUrls.size)
+            assertTrue(controller.playedUrls[1].endsWith("/Two.mp4"))
+            assertEquals(AirPlayMediaKind.Photo, vm.uiState.value.nowCastingKind)
+            assertEquals("Two.jpg", vm.uiState.value.nowCastingTitle)
+            assertNull(vm.uiState.value.errorMessage)
+
+            vm.disconnect()
+            awaitCondition { controller.connectionState.value == AirPlayConnectionState.Disconnected }
+        } finally {
+            createdServer?.close()
+        }
+    }
+
+    @Test
+    fun castPhoto_skipsPutPhotoWhenServerInfoReportsNoPhotoSupport() = runTest(testDispatcher) {
+        val store = InMemoryPairedDeviceStore()
+        val discovery = FakeAirPlayDiscovery()
+        val bridge = FakeLocalMediaBridge()
+        var photoCalls = 0
+        val controller = FakeAirPlayController(
+            onConnect = { _, _, _ ->
+                // AirPlay 2 features with bit 1 (SupportsAirPlayPhoto) = 0.
+                AirPlayServerInfo(
+                    deviceId = "AA:BB:CC:DD:EE:FF",
+                    name = "Living Room",
+                    features = 0x0003004000000200L,
+                )
+            },
+            onCastPhoto = {
+                photoCalls++
+                throw AssertionError("PUT /photo should not be attempted when supportsPhoto is false")
+            },
+        )
+        var createdServer: LocalMediaHttpServer? = null
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = discovery,
+            pairedDeviceStore = store,
+            localMediaBridge = bridge,
+            lanAddressResolver = FakeLanAddressResolver("192.168.101.38"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+            mediaServerFactory = {
+                LocalMediaHttpServer(bindAddress = "127.0.0.1", port = 0).also {
+                    createdServer = it
+                }
+            },
+        )
+
+        try {
+            vm.selectReceiver(sampleDiscoveredAirPlay("aabbccddeeff", "Living Room", "192.168.101.10"))
+            advanceUntilIdle()
+
+            vm.onPhotosPicked(listOf(PhotoSlideItem("content://photos/5", "Family.heic")))
+            vm.castPhotoAt(0)
+            awaitCondition { controller.playedUrls.size == 1 && !vm.uiState.value.isCastingBusy }
+
+            assertEquals(0, photoCalls)
+            assertEquals(1, bridge.stillVideoCalls.size)
+            assertEquals(1, controller.playedUrls.size)
+            assertTrue(controller.playedUrls[0].endsWith("/Family.mp4"))
+            assertEquals(AirPlayMediaKind.Photo, vm.uiState.value.nowCastingKind)
+            assertNull(vm.uiState.value.errorMessage)
+
+            vm.disconnect()
+            awaitCondition { controller.connectionState.value == AirPlayConnectionState.Disconnected }
+        } finally {
+            createdServer?.close()
+        }
+    }
+
     private fun TestScope.awaitCondition(
         timeoutMs: Long = 2_000L,
         predicate: () -> Boolean,
@@ -663,6 +795,8 @@ class AirPlayViewModelTest {
         ),
         private val photoBytes: ByteArray = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()),
     ) : LocalMediaBridge {
+        val stillVideoCalls = mutableListOf<Pair<String, String>>()
+
         override suspend fun createMediaSource(
             uriString: String,
             displayName: String,
@@ -674,6 +808,19 @@ class AirPlayViewModelTest {
             maxDimensionPx: Int,
             quality: Int,
         ): ByteArray = photoBytes
+
+        override suspend fun createStillPhotoVideoSource(
+            uriString: String,
+            displayName: String,
+        ): MediaContentSource {
+            stillVideoCalls += uriString to displayName
+            val mp4Name = displayName.substringBeforeLast('.') + ".mp4"
+            return ByteArrayMediaSource(
+                displayName = mp4Name,
+                mimeType = "video/mp4",
+                bytes = byteArrayOf(0, 0, 0, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte()),
+            )
+        }
 
         override fun resolveDisplayInfo(uriString: String, fallbackMime: String?): Pair<String, String> =
             "resolved_media" to (fallbackMime ?: "video/mp4")

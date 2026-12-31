@@ -16,14 +16,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.Locale
 
 interface LocalMediaBridge {
     suspend fun createMediaSource(uriString: String, displayName: String, mimeType: String): MediaContentSource
     suspend fun loadPhotoAsJpeg(uriString: String, maxDimensionPx: Int = 3840, quality: Int = 90): ByteArray
+    suspend fun createStillPhotoVideoSource(uriString: String, displayName: String): MediaContentSource
     fun resolveDisplayInfo(uriString: String, fallbackMime: String?): Pair<String, String>
 }
 
@@ -31,7 +34,8 @@ class AndroidLocalMediaBridge(
     context: Context,
 ) : LocalMediaBridge {
 
-    private val contentResolver: ContentResolver = context.applicationContext.contentResolver
+    private val appContext: Context = context.applicationContext
+    private val contentResolver: ContentResolver = appContext.contentResolver
 
     override fun resolveDisplayInfo(uriString: String, fallbackMime: String?): Pair<String, String> {
         val uri = Uri.parse(uriString)
@@ -124,7 +128,61 @@ class AndroidLocalMediaBridge(
         quality: Int,
     ): ByteArray = withContext(Dispatchers.IO) {
         val uri = Uri.parse(uriString)
-        val outputBitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val outputBitmap = decodePhotoBitmap(uri, uriString, maxDimensionPx)
+
+        try {
+            val out = ByteArrayOutputStream()
+            val ok = outputBitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), out)
+            if (!ok) {
+                throw IOException("Failed to compress photo as JPEG")
+            }
+            out.toByteArray()
+        } finally {
+            outputBitmap.recycle()
+        }
+    }
+
+    override suspend fun createStillPhotoVideoSource(
+        uriString: String,
+        displayName: String,
+    ): MediaContentSource = withContext(Dispatchers.IO) {
+        val cacheDir = File(appContext.cacheDir, STILL_PHOTO_CACHE_DIR).apply { mkdirs() }
+        val hash = sha256Hex(uriString)
+        val targetFile = File(cacheDir, "$hash.mp4")
+
+        if (targetFile.exists() && targetFile.length() > 0L) {
+            targetFile.setLastModified(System.currentTimeMillis())
+        } else {
+            val uri = Uri.parse(uriString)
+            val bitmap = decodePhotoBitmap(uri, uriString, STILL_PHOTO_MAX_DIMENSION_PX)
+            val tempFile = File(cacheDir, "$hash-${System.nanoTime()}.tmp")
+            try {
+                StillPhotoMp4Encoder.encode(bitmap, tempFile)
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } catch (t: Throwable) {
+                tempFile.delete()
+                throw t
+            } finally {
+                bitmap.recycle()
+            }
+            prunePhotoCache(cacheDir, keepFile = targetFile)
+        }
+
+        FileMediaSource(
+            file = targetFile,
+            displayName = buildStillPhotoMp4Name(displayName),
+            mimeType = "video/mp4",
+        )
+    }
+
+    private fun decodePhotoBitmap(uri: Uri, uriString: String, maxDimensionPx: Int): Bitmap {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 decodeWithImageDecoder(uri, maxDimensionPx)
             } catch (e: CancellationException) {
@@ -137,17 +195,23 @@ class AndroidLocalMediaBridge(
         } else {
             decodeWithBitmapFactory(uri, uriString, maxDimensionPx)
         }
+    }
 
-        try {
-            val out = ByteArrayOutputStream()
-            val ok = outputBitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), out)
-            if (!ok) {
-                throw IOException("Failed to compress photo as JPEG")
-            }
-            out.toByteArray()
-        } finally {
-            outputBitmap.recycle()
-        }
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
+
+    private fun prunePhotoCache(cacheDir: File, keepFile: File) {
+        val cached = cacheDir.listFiles { file ->
+            file.isFile && file.extension.equals("mp4", ignoreCase = true)
+        }?.toList().orEmpty()
+        if (cached.size <= MAX_CACHED_PHOTO_MP4S) return
+        cached
+            .filter { it.absolutePath != keepFile.absolutePath }
+            .sortedBy { it.lastModified() }
+            .take(cached.size - MAX_CACHED_PHOTO_MP4S)
+            .forEach { runCatching { it.delete() } }
     }
 
     @RequiresApi(Build.VERSION_CODES.P)
@@ -343,8 +407,37 @@ class AndroidLocalMediaBridge(
         }
     }
 
+    private class FileMediaSource(
+        private val file: File,
+        override val displayName: String,
+        override val mimeType: String,
+    ) : MediaContentSource {
+        override val contentLength: Long
+            get() = file.length()
+
+        override fun openStream(offset: Long): InputStream {
+            val total = file.length()
+            require(offset in 0L..total) {
+                "Offset $offset out of bounds for length $total"
+            }
+            val fis = FileInputStream(file)
+            return try {
+                if (offset > 0L) {
+                    fis.channel.position(offset)
+                }
+                fis
+            } catch (t: Throwable) {
+                runCatching { fis.close() }
+                throw t
+            }
+        }
+    }
+
     companion object {
         private const val MAX_IN_MEMORY_MEDIA_BYTES = 64 * 1024 * 1024
+        private const val STILL_PHOTO_CACHE_DIR = "airplay_photos"
+        private const val STILL_PHOTO_MAX_DIMENSION_PX = 1920
+        private const val MAX_CACHED_PHOTO_MP4S = 4
     }
 }
 

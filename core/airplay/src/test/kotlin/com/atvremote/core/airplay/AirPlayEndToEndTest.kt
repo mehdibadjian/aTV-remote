@@ -294,4 +294,94 @@ class AirPlayEndToEndTest {
         val closedProbe = AirPlayClient.probeDevice(host = "127.0.0.1", port = closedPort, timeoutMs = 500)
         assertEquals(null, closedProbe)
     }
+
+    @Test
+    fun `tvOS AirPlay 2 play queue handles NTP timing, event channel, MP4 and HLS playback, controls, replacement, and teardown`() = runBlocking {
+        FakeAirPlayServer(mode = FakeAirPlayServer.Mode.TvOsPlayQueueHap, pin = "2468").use { server ->
+            val client = AirPlayClient()
+            try {
+                val pinSession = client.beginPinPairing("127.0.0.1", server.port, clientName = "Pixel 9")
+                val credentials = pinSession.submitPin("2468")
+
+                val info = client.connect(
+                    host = "127.0.0.1",
+                    port = server.port,
+                    credentials = credentials,
+                    clientName = "Pixel 9",
+                )
+                assertNotNull(info)
+                assertFalse(info.supportsPhoto)
+                assertTrue(info.supportsAirPlay2PlayQueue)
+
+                // First item: local MP4 photo video ("file")
+                client.playUrl("http://127.0.0.1:8080/media/tok/photo.mp4")
+                assertTrue(server.timingReplyValid)
+                assertTrue(server.eventChannelConnected)
+                assertEquals("http://127.0.0.1:8080/media/tok/photo.mp4", server.lastPlayedUrl)
+                assertEquals("file", server.lastPlayQueueMediaType)
+                assertEquals("1", server.lastCommandStreamId)
+
+                val firstInsert = server.recordedCommands.first { it["type"] == "insertPlayQueueItem" }
+                val firstItem = firstInsert["item"] as Map<*, *>
+                assertNotNull(firstItem["Start-Position"])
+
+                val actionAtEnd = server.recordedCommands.first {
+                    it["type"] == "setProperty" && it["property"] == "actionAtItemEnd"
+                }
+                assertEquals(1L, actionAtEnd["value"])
+
+                client.pause()
+                assertEquals(0.0, server.currentRate)
+                client.play()
+                assertEquals(1.0, server.currentRate)
+                client.scrub(30.5)
+                assertEquals(30.5, server.currentPosition, 0.01)
+
+                val fetchedInfo = client.fetchPlaybackInfo()
+                assertEquals(180.0, fetchedInfo.durationSeconds, 0.01)
+                assertEquals(30.5, fetchedInfo.positionSeconds, 0.01)
+                assertTrue(fetchedInfo.isPlaying)
+                assertEquals(0, server.legacyPlaybackInfoCalls)
+                assertTrue(server.recordedEventAcks.isNotEmpty())
+
+                // Second item: HLS stream triggers removePlayQueueItem first and uses mediaType "streaming"
+                val commandsBeforeSecond = server.recordedCommands.size
+                client.playUrl("https://example.com/live/master.m3u8?token=abc")
+                val secondCommands = server.recordedCommands.drop(commandsBeforeSecond)
+                val removeIdx = secondCommands.indexOfFirst { it["type"] == "removePlayQueueItem" }
+                val insertIdx = secondCommands.indexOfFirst { it["type"] == "insertPlayQueueItem" }
+                assertTrue(removeIdx >= 0 && removeIdx < insertIdx)
+                assertEquals("streaming", server.lastPlayQueueMediaType)
+                assertEquals("https://example.com/live/master.m3u8?token=abc", server.lastPlayedUrl)
+
+                client.stop()
+                assertTrue(server.stopped)
+                assertEquals(0.0, client.playbackInfo.value.rate)
+            } finally {
+                client.disconnect()
+            }
+            assertTrue(server.recordedRequests.any { it.method == "TEARDOWN" })
+            assertEquals(AirPlayConnectionState.Disconnected, client.connectionState.value)
+        }
+    }
+
+    @Test
+    fun `PUT photo returning 501 throws HttpError 501 while keeping session alive for playUrl`() = runBlocking {
+        FakeAirPlayServer(mode = FakeAirPlayServer.Mode.TvOsPlayQueueHap).use { server ->
+            val client = AirPlayClient()
+            try {
+                client.connect("127.0.0.1", server.port, preferTransient = true)
+                val err = assertFailsWith<AirPlayException.HttpError> {
+                    client.castPhoto(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()), "k1")
+                }
+                assertEquals(501, err.statusCode)
+                assertIs<AirPlayConnectionState.Connected>(client.connectionState.value)
+
+                client.playUrl("http://127.0.0.1:9000/media/abc/still.mp4")
+                assertEquals("http://127.0.0.1:9000/media/abc/still.mp4", server.lastPlayedUrl)
+            } finally {
+                client.disconnect()
+            }
+        }
+    }
 }
