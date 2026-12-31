@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
                     controllerFactory = app.airPlayControllerFactory,
                     companionDiscovery = app.discovery,
                     airPlayProber = { host, port -> AirPlayClient.probeDevice(host, port) },
+                    galleryRepository = app.galleryRepository,
                 ) as T
             }
         }
@@ -110,30 +111,69 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val mimeType = intent.type.orEmpty()
-        val streamUri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        when (intent?.action) {
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = IntentCompat.getParcelableArrayListExtra(
+                    intent,
+                    Intent.EXTRA_STREAM,
+                    Uri::class.java,
+                ).orEmpty()
+                if (uris.isEmpty()) return
+                val app = application as AtvRemoteApp
+                val items = uris.mapIndexedNotNull { index, uri ->
+                    val (displayName, resolvedMime) = app.localMediaBridge.resolveDisplayInfo(
+                        uriString = uri.toString(),
+                        fallbackMime = intent.type,
+                    )
+                    val lowerMime = resolvedMime.lowercase()
+                    val kind = when {
+                        lowerMime.startsWith("image/") -> com.atvremote.core.airplay.AirPlayMediaKind.Photo
+                        lowerMime.startsWith("video/") -> com.atvremote.core.airplay.AirPlayMediaKind.Video
+                        lowerMime.startsWith("audio/") -> com.atvremote.core.airplay.AirPlayMediaKind.Audio
+                        else -> null
+                    } ?: return@mapIndexedNotNull null
+                    com.atvremote.app.airplay.GalleryMediaItem(
+                        id = -(index + 1L),
+                        uriString = uri.toString(),
+                        displayName = displayName,
+                        mimeType = resolvedMime,
+                        kind = kind,
+                        bucketId = "shared",
+                        bucketName = "Shared",
+                    )
+                }
+                if (items.isNotEmpty()) {
+                    airPlayViewModel.handleSharedMediaBatch(items)
+                    openAirPlayRequestCount++
+                }
+            }
 
-        if (streamUri != null && !mimeType.startsWith("text/")) {
-            val app = application as AtvRemoteApp
-            val (displayName, resolvedMime) = app.localMediaBridge.resolveDisplayInfo(
-                uriString = streamUri.toString(),
-                fallbackMime = intent.type,
-            )
-            airPlayViewModel.handleSharedMedia(
-                uriString = streamUri.toString(),
-                displayName = displayName,
-                mimeType = resolvedMime,
-            )
-            openAirPlayRequestCount++
-            return
-        }
+            Intent.ACTION_SEND -> {
+                val mimeType = intent.type.orEmpty()
+                val streamUri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
 
-        if (sharedText.isNotEmpty()) {
-            val extractedUrl = URL_REGEX.find(sharedText)?.value ?: sharedText
-            airPlayViewModel.handleSharedUrl(extractedUrl)
-            openAirPlayRequestCount++
+                if (streamUri != null && !mimeType.startsWith("text/")) {
+                    val app = application as AtvRemoteApp
+                    val (displayName, resolvedMime) = app.localMediaBridge.resolveDisplayInfo(
+                        uriString = streamUri.toString(),
+                        fallbackMime = intent.type,
+                    )
+                    airPlayViewModel.handleSharedMedia(
+                        uriString = streamUri.toString(),
+                        displayName = displayName,
+                        mimeType = resolvedMime,
+                    )
+                    openAirPlayRequestCount++
+                    return
+                }
+
+                if (sharedText.isNotEmpty()) {
+                    val extractedUrl = URL_REGEX.find(sharedText)?.value ?: sharedText
+                    airPlayViewModel.handleSharedUrl(extractedUrl)
+                    openAirPlayRequestCount++
+                }
+            }
         }
     }
 

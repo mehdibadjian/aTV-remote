@@ -277,6 +277,37 @@ class AirPlayPlistCodecTest {
         )
         assertFalse(ended.isPlaying)
         assertFalse(ended.readyToPlay)
+        assertTrue(ended.finished)
+
+        val pausedAfterEnd = AirPlayPlistCodec.applyPlayQueueEvent(
+            mapOf("type" to "playbackState", "name" to "paused"),
+            ended,
+        )
+        assertFalse(pausedAfterEnd.isPlaying)
+        assertTrue(pausedAfterEnd.finished)
+
+        val resumed = AirPlayPlistCodec.applyPlayQueueEvent(
+            mapOf("type" to "playbackState", "name" to "playing"),
+            pausedAfterEnd,
+        )
+        assertTrue(resumed.isPlaying)
+        assertFalse(resumed.finished)
+
+        val stateEnded = AirPlayPlistCodec.applyPlayQueueEvent(
+            mapOf("type" to "playbackState", "name" to "ended"),
+            resumed,
+        )
+        assertFalse(stateEnded.isPlaying)
+        assertFalse(stateEnded.readyToPlay)
+        assertTrue(stateEnded.finished)
+
+        val removed = AirPlayPlistCodec.applyPlayQueueEvent(
+            mapOf("type" to "notification", "name" to "itemRemoved"),
+            infoResp,
+        )
+        assertFalse(removed.isPlaying)
+        assertFalse(removed.readyToPlay)
+        assertFalse(removed.finished)
     }
 
     @Test

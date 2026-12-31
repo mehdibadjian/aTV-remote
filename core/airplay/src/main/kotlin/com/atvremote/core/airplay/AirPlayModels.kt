@@ -76,6 +76,7 @@ data class AirPlayPlaybackInfo(
     val readyToPlay: Boolean = false,
     val playbackBufferEmpty: Boolean = false,
     val playbackLikelyToKeepUp: Boolean = true,
+    val finished: Boolean = false,
 ) {
     val isPlaying: Boolean
         get() = rate > 0.01

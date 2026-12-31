@@ -14,6 +14,8 @@ import com.atvremote.core.airplay.ByteArrayMediaSource
 import com.atvremote.core.airplay.MediaContentSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -22,6 +24,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 interface LocalMediaBridge {
     suspend fun createMediaSource(uriString: String, displayName: String, mimeType: String): MediaContentSource
@@ -142,36 +145,41 @@ class AndroidLocalMediaBridge(
         }
     }
 
+    private val stillPhotoEncodeLocks = ConcurrentHashMap<String, Mutex>()
+
     override suspend fun createStillPhotoVideoSource(
         uriString: String,
         displayName: String,
     ): MediaContentSource = withContext(Dispatchers.IO) {
         val cacheDir = File(appContext.cacheDir, STILL_PHOTO_CACHE_DIR).apply { mkdirs() }
         val hash = sha256Hex(uriString)
+        val lock = stillPhotoEncodeLocks.computeIfAbsent(hash) { Mutex() }
         val targetFile = File(cacheDir, "$hash.mp4")
 
-        if (targetFile.exists() && targetFile.length() > 0L) {
-            targetFile.setLastModified(System.currentTimeMillis())
-        } else {
-            val uri = Uri.parse(uriString)
-            val bitmap = decodePhotoBitmap(uri, uriString, STILL_PHOTO_MAX_DIMENSION_PX)
-            val tempFile = File(cacheDir, "$hash-${System.nanoTime()}.tmp")
-            try {
-                StillPhotoMp4Encoder.encode(bitmap, tempFile)
-                if (targetFile.exists()) {
-                    targetFile.delete()
-                }
-                if (!tempFile.renameTo(targetFile)) {
-                    tempFile.copyTo(targetFile, overwrite = true)
+        lock.withLock {
+            if (targetFile.exists() && targetFile.length() > 0L) {
+                targetFile.setLastModified(System.currentTimeMillis())
+            } else {
+                val uri = Uri.parse(uriString)
+                val bitmap = decodePhotoBitmap(uri, uriString, STILL_PHOTO_MAX_DIMENSION_PX)
+                val tempFile = File(cacheDir, "$hash-${System.nanoTime()}.tmp")
+                try {
+                    StillPhotoMp4Encoder.encode(bitmap, tempFile)
+                    if (targetFile.exists()) {
+                        targetFile.delete()
+                    }
+                    if (!tempFile.renameTo(targetFile)) {
+                        tempFile.copyTo(targetFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                } catch (t: Throwable) {
                     tempFile.delete()
+                    throw t
+                } finally {
+                    bitmap.recycle()
                 }
-            } catch (t: Throwable) {
-                tempFile.delete()
-                throw t
-            } finally {
-                bitmap.recycle()
+                prunePhotoCache(cacheDir, keepFile = targetFile)
             }
-            prunePhotoCache(cacheDir, keepFile = targetFile)
         }
 
         FileMediaSource(
@@ -437,7 +445,7 @@ class AndroidLocalMediaBridge(
         private const val MAX_IN_MEMORY_MEDIA_BYTES = 64 * 1024 * 1024
         private const val STILL_PHOTO_CACHE_DIR = "airplay_photos"
         private const val STILL_PHOTO_MAX_DIMENSION_PX = 1920
-        private const val MAX_CACHED_PHOTO_MP4S = 4
+        private const val MAX_CACHED_PHOTO_MP4S = 12
     }
 }
 

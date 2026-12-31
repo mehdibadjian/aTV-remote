@@ -113,7 +113,11 @@ class DemoAirPlayController(
     override suspend fun setRate(rate: Double) {
         ensureConnected()
         _playbackInfo.update { current ->
-            current.copy(rate = rate.coerceAtLeast(0.0))
+            val clamped = rate.coerceAtLeast(0.0)
+            current.copy(
+                rate = clamped,
+                finished = if (clamped > 0.01) false else current.finished,
+            )
         }
     }
 
@@ -133,7 +137,10 @@ class DemoAirPlayController(
             } else {
                 DEMO_DURATION_SECONDS
             }
-            current.copy(positionSeconds = positionSeconds.coerceIn(0.0, duration))
+            current.copy(
+                positionSeconds = positionSeconds.coerceIn(0.0, duration),
+                finished = false,
+            )
         }
     }
 
@@ -168,8 +175,13 @@ class DemoAirPlayController(
                     } else {
                         val nextPos = (info.positionSeconds + stepSeconds * info.rate)
                             .coerceAtMost(info.durationSeconds)
-                        val nextRate = if (nextPos >= info.durationSeconds) 0.0 else info.rate
-                        info.copy(positionSeconds = nextPos, rate = nextRate)
+                        val reachedEnd = nextPos >= info.durationSeconds
+                        val nextRate = if (reachedEnd) 0.0 else info.rate
+                        info.copy(
+                            positionSeconds = nextPos,
+                            rate = nextRate,
+                            finished = reachedEnd,
+                        )
                     }
                 }
             }

@@ -2,8 +2,17 @@ package com.atvremote.app.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.atvremote.app.airplay.DeviceGalleryRepository
+import com.atvremote.app.airplay.EmptyDeviceGalleryRepository
+import com.atvremote.app.airplay.GalleryAlbum
+import com.atvremote.app.airplay.GalleryMediaFilter
+import com.atvremote.app.airplay.GalleryMediaItem
+import com.atvremote.app.airplay.GalleryPermissionState
 import com.atvremote.app.airplay.LanAddressResolver
 import com.atvremote.app.airplay.LocalMediaBridge
+import com.atvremote.app.airplay.SlideshowInterval
+import com.atvremote.app.airplay.buildGalleryAlbums
+import com.atvremote.app.airplay.filterGalleryItems
 import com.atvremote.app.demo.DemoAirPlayController
 import com.atvremote.core.airplay.AirPlayClient
 import com.atvremote.core.airplay.AirPlayConnectionState
@@ -30,6 +39,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,9 +51,9 @@ import java.util.Locale
 import java.util.UUID
 
 enum class AirPlayTab(val label: String) {
-    VideoUrl("Video URL"),
-    LocalMedia("Local Media"),
-    Photos("Photos"),
+    Gallery("Gallery"),
+    LocalMedia("Files"),
+    VideoUrl("Web URL"),
 }
 
 data class AirPlaySampleStream(
@@ -90,11 +100,23 @@ data class AirPlayUiState(
     val isDemoMode: Boolean = false,
     val connectionState: AirPlayConnectionState = AirPlayConnectionState.Disconnected,
     val playbackInfo: AirPlayPlaybackInfo = AirPlayPlaybackInfo(),
-    val activeTab: AirPlayTab = AirPlayTab.VideoUrl,
+    val activeTab: AirPlayTab = AirPlayTab.Gallery,
     val urlInput: String = "",
     val selectedLocalMedia: LocalMediaSelection? = null,
-    val photoQueue: List<PhotoSlideItem> = emptyList(),
-    val currentPhotoIndex: Int = -1,
+    val galleryPermissionState: GalleryPermissionState = GalleryPermissionState.Unknown,
+    val galleryItems: List<GalleryMediaItem> = emptyList(),
+    val galleryAlbums: List<GalleryAlbum> = emptyList(),
+    val selectedAlbumId: String = "",
+    val galleryFilter: GalleryMediaFilter = GalleryMediaFilter.All,
+    val isLoadingGallery: Boolean = false,
+    val galleryError: String? = null,
+    val isSelectionMode: Boolean = false,
+    val selectedGalleryUris: Set<String> = emptySet(),
+    val castQueue: List<GalleryMediaItem> = emptyList(),
+    val currentQueueIndex: Int = -1,
+    val autoAdvanceEnabled: Boolean = false,
+    val slideshowInterval: SlideshowInterval = SlideshowInterval.Medium,
+    val loopQueueEnabled: Boolean = false,
     val photoTransition: AirPlayPhotoTransition = AirPlayPhotoTransition.Dissolve,
     val nowCastingTitle: String? = null,
     val nowCastingSubtitle: String? = null,
@@ -108,6 +130,17 @@ data class AirPlayUiState(
 ) {
     val isConnected: Boolean get() = connectionState is AirPlayConnectionState.Connected
     val isActivelyCasting: Boolean get() = nowCastingTitle != null && isConnected
+    val photoQueue: List<PhotoSlideItem>
+        get() = castQueue.map { PhotoSlideItem(uriString = it.uriString, displayName = it.displayName) }
+    val currentPhotoIndex: Int get() = currentQueueIndex
+    val visibleGalleryItems: List<GalleryMediaItem>
+        get() = filterGalleryItems(galleryItems, galleryFilter, selectedAlbumId)
+    val activeQueueUri: String?
+        get() = if (isActivelyCasting) castQueue.getOrNull(currentQueueIndex)?.uriString else null
+    val hasNextQueueItem: Boolean
+        get() = castQueue.size > 1 && (currentQueueIndex < castQueue.lastIndex || loopQueueEnabled)
+    val hasPreviousQueueItem: Boolean
+        get() = castQueue.size > 1 && (currentQueueIndex > 0 || loopQueueEnabled)
 }
 
 class AirPlayViewModel(
@@ -120,6 +153,7 @@ class AirPlayViewModel(
     private val mediaServerFactory: () -> LocalMediaHttpServer = { LocalMediaHttpServer() },
     private val companionDiscovery: AppleTvDiscovery? = null,
     private val airPlayProber: suspend (host: String, port: Int) -> AirPlayProbeResult? = { _, _ -> null },
+    private val galleryRepository: DeviceGalleryRepository = EmptyDeviceGalleryRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AirPlayUiState())
@@ -133,6 +167,9 @@ class AirPlayViewModel(
     private var companionDiscoveryJob: Job? = null
     private var probeJob: Job? = null
     private var pinPairingJob: Job? = null
+    private var galleryLoadJob: Job? = null
+    private var autoAdvanceJob: Job? = null
+    private var prewarmJob: Job? = null
     private var activePinSession: AirPlayPinSession? = null
 
     private var mdnsReceivers: List<DiscoveredAirPlayDevice> = emptyList()
@@ -147,6 +184,8 @@ class AirPlayViewModel(
     private var pendingCastAction: PendingCastAction? = null
     private val photoAssetKeys = HashMap<String, String>()
     private var putPhotoFallbackActive = false
+    private var userPausedPlayback = false
+    private var consecutiveAutoAdvanceErrors = 0
     private var lastSyncedRemoteState: Pair<String?, Boolean>? = null
     private var syncedFromRemoteDemo = false
 
@@ -154,6 +193,8 @@ class AirPlayViewModel(
         val title: String,
         val subtitle: String?,
         val kind: AirPlayMediaKind,
+        val queueIndex: Int? = null,
+        val durationMs: Long = 0L,
         val block: suspend (AirPlayController) -> Unit,
     )
 
@@ -463,6 +504,7 @@ class AirPlayViewModel(
         connectJob?.cancel()
         castJob?.cancel()
         pinPairingJob?.cancel()
+        cancelAutomationJobs()
         cancelStalePinSessionAsync()
         pendingCastAction = null
         putPhotoFallbackActive = false
@@ -548,6 +590,7 @@ class AirPlayViewModel(
         castJob = null
         pinPairingJob?.cancel()
         pinPairingJob = null
+        cancelAutomationJobs()
         cancelStalePinSessionAsync()
         pendingCastAction = null
         putPhotoFallbackActive = false
@@ -572,6 +615,7 @@ class AirPlayViewModel(
                 isDemoMode = false,
                 connectionState = AirPlayConnectionState.Disconnected,
                 playbackInfo = AirPlayPlaybackInfo(),
+                autoAdvanceEnabled = false,
                 nowCastingTitle = null,
                 nowCastingSubtitle = null,
                 nowCastingKind = null,
@@ -590,6 +634,7 @@ class AirPlayViewModel(
         connectJob?.cancel()
         castJob?.cancel()
         pinPairingJob?.cancel()
+        cancelAutomationJobs()
         cancelStalePinSessionAsync()
         putPhotoFallbackActive = false
 
@@ -838,113 +883,336 @@ class AirPlayViewModel(
             subtitle = subtitle,
             kind = selection.kind,
         ) { controller ->
-            if (_uiState.value.isDemoMode) {
-                val safeName = selection.displayName.replace(" ", "%20")
-                controller.playUrl("http://${DemoAirPlayController.DEMO_HOST}/media/$safeName")
-            } else {
-                val lanIp = lanAddressResolver.resolveLanIpv4()
-                    ?: throw IllegalStateException(
-                        "Unable to determine phone Wi-Fi IP address. Connect to the same Wi-Fi network as your Apple TV."
-                    )
-                val source = localMediaBridge.createMediaSource(
-                    uriString = selection.uriString,
-                    displayName = selection.displayName,
-                    mimeType = selection.mimeType,
-                )
-                val server = ensureMediaServerStarted()
-                val previousToken = activeMediaToken
-                val newToken = server.register(source)
-                activeMediaToken = newToken
-                try {
-                    val streamUrl = server.buildUrl(lanIp, newToken)
-                    controller.playUrl(streamUrl)
-                } catch (t: Throwable) {
-                    server.unregister(newToken)
-                    if (activeMediaToken == newToken) {
-                        activeMediaToken = previousToken
-                    }
-                    throw t
+            streamLocalMedia(
+                controller = controller,
+                uriString = selection.uriString,
+                displayName = selection.displayName,
+                mimeType = selection.mimeType,
+            )
+        }
+    }
+
+    // ---- Gallery & Unified Cast Queue ----
+
+    fun updateGalleryPermission(state: GalleryPermissionState) {
+        val previous = _uiState.value.galleryPermissionState
+        _uiState.update { it.copy(galleryPermissionState = state) }
+        val granted = state == GalleryPermissionState.FullGranted ||
+            state == GalleryPermissionState.PartialGranted
+        if (granted && (previous != state || _uiState.value.galleryItems.isEmpty())) {
+            refreshGallery()
+        }
+    }
+
+    fun refreshGallery() {
+        galleryLoadJob?.cancel()
+        _uiState.update { it.copy(isLoadingGallery = true, galleryError = null) }
+        galleryLoadJob = viewModelScope.launch {
+            try {
+                val items = withContext(Dispatchers.IO) {
+                    galleryRepository.loadGalleryMedia()
                 }
-                if (previousToken != null && previousToken != newToken) {
-                    server.unregister(previousToken)
+                val albums = buildGalleryAlbums(items)
+                val validUris = items.mapTo(HashSet(items.size)) { it.uriString }
+                _uiState.update { state ->
+                    val albumStillExists = state.selectedAlbumId.isBlank() ||
+                        albums.any { it.id == state.selectedAlbumId }
+                    state.copy(
+                        galleryItems = items,
+                        galleryAlbums = albums,
+                        selectedAlbumId = if (albumStillExists) state.selectedAlbumId else "",
+                        selectedGalleryUris = state.selectedGalleryUris.filterTo(LinkedHashSet()) { it in validUris },
+                        isLoadingGallery = false,
+                        galleryError = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
+                _uiState.update {
+                    it.copy(
+                        isLoadingGallery = false,
+                        galleryError = e.message ?: "Unable to load device gallery",
+                    )
                 }
             }
         }
     }
 
-    fun onPhotosPicked(items: List<PhotoSlideItem>) {
-        if (items.isEmpty()) return
+    fun setGalleryFilter(filter: GalleryMediaFilter) {
+        _uiState.update { it.copy(galleryFilter = filter) }
+    }
+
+    fun selectGalleryAlbum(albumId: String) {
+        _uiState.update { it.copy(selectedAlbumId = albumId) }
+    }
+
+    fun toggleSelectionMode(enabled: Boolean) {
         _uiState.update {
             it.copy(
-                photoQueue = items,
-                currentPhotoIndex = 0,
-                errorMessage = null,
+                isSelectionMode = enabled,
+                selectedGalleryUris = if (enabled) it.selectedGalleryUris else emptySet(),
             )
         }
     }
 
-    fun castPhotoAt(index: Int) {
-        val queue = _uiState.value.photoQueue
-        if (index !in queue.indices) return
-        val item = queue[index]
-        val assetKey = photoAssetKeys.getOrPut(item.uriString) { UUID.randomUUID().toString() }
+    fun toggleGalleryItemSelection(uriString: String) {
+        _uiState.update { state ->
+            val updated = LinkedHashSet(state.selectedGalleryUris)
+            if (!updated.add(uriString)) {
+                updated.remove(uriString)
+            }
+            state.copy(selectedGalleryUris = updated)
+        }
+    }
 
+    fun selectAllVisibleGalleryItems() {
+        _uiState.update { state ->
+            val allVisible = state.visibleGalleryItems.mapTo(LinkedHashSet()) { it.uriString }
+            state.copy(isSelectionMode = true, selectedGalleryUris = allVisible)
+        }
+    }
+
+    fun clearGallerySelection() {
+        _uiState.update { it.copy(selectedGalleryUris = emptySet()) }
+    }
+
+    fun onGalleryMediaPicked(items: List<GalleryMediaItem>, autoCastAll: Boolean = true) {
+        if (items.isEmpty()) return
+        _uiState.update { state ->
+            val shouldPopulateGallery = state.galleryPermissionState != GalleryPermissionState.FullGranted
+            if (shouldPopulateGallery) {
+                val albums = buildGalleryAlbums(items)
+                state.copy(
+                    galleryItems = items,
+                    galleryAlbums = albums,
+                    selectedAlbumId = "",
+                    galleryFilter = GalleryMediaFilter.All,
+                    galleryError = null,
+                    isSelectionMode = false,
+                    selectedGalleryUris = emptySet(),
+                    castQueue = items,
+                    currentQueueIndex = 0,
+                    errorMessage = null,
+                )
+            } else {
+                state.copy(
+                    castQueue = items,
+                    currentQueueIndex = 0,
+                    errorMessage = null,
+                )
+            }
+        }
+        if (autoCastAll) {
+            castQueue(items = items, startIndex = 0, enableAutoAdvance = items.size > 1)
+        }
+    }
+
+    fun castAllVisibleGallery() {
+        val items = _uiState.value.visibleGalleryItems
+        if (items.isEmpty()) return
+        castQueue(items = items, startIndex = 0, enableAutoAdvance = items.size > 1)
+    }
+
+    fun castSelectedGalleryItems() {
+        val state = _uiState.value
+        val selectedSet = state.selectedGalleryUris
+        if (selectedSet.isEmpty()) return
+        val selected = state.visibleGalleryItems.filter { it.uriString in selectedSet }
+        if (selected.isEmpty()) return
+        _uiState.update { it.copy(isSelectionMode = false, selectedGalleryUris = emptySet()) }
+        castQueue(items = selected, startIndex = 0, enableAutoAdvance = selected.size > 1)
+    }
+
+    fun castGalleryItem(item: GalleryMediaItem) {
+        val visible = _uiState.value.visibleGalleryItems
+        val idx = visible.indexOfFirst { it.uriString == item.uriString }
+        if (idx >= 0) {
+            castQueue(
+                items = visible,
+                startIndex = idx,
+                enableAutoAdvance = _uiState.value.autoAdvanceEnabled,
+            )
+        } else {
+            castQueue(
+                items = listOf(item),
+                startIndex = 0,
+                enableAutoAdvance = false,
+            )
+        }
+    }
+
+    fun castQueue(
+        items: List<GalleryMediaItem>,
+        startIndex: Int = 0,
+        enableAutoAdvance: Boolean = false,
+    ) {
+        if (items.isEmpty()) return
+        val safeStart = startIndex.coerceIn(0, items.lastIndex)
+        consecutiveAutoAdvanceErrors = 0
         _uiState.update {
             it.copy(
-                activeTab = AirPlayTab.Photos,
-                currentPhotoIndex = index,
+                castQueue = items,
+                currentQueueIndex = safeStart,
+                autoAdvanceEnabled = enableAutoAdvance,
+                errorMessage = null,
+            )
+        }
+        castQueueItemAt(safeStart)
+    }
+
+    fun castQueueItemAt(index: Int) {
+        val queue = _uiState.value.castQueue
+        if (index !in queue.indices) return
+        val item = queue[index]
+        cancelAutomationJobs()
+
+        val kindLabel = when (item.kind) {
+            AirPlayMediaKind.Photo -> "Photo"
+            AirPlayMediaKind.Video -> "Video"
+            AirPlayMediaKind.Audio -> "Audio"
+        }
+        val subtitle = "${index + 1} of ${queue.size} · $kindLabel"
+
+        _uiState.update { state ->
+            state.copy(
+                activeTab = if (item.kind == AirPlayMediaKind.Audio) state.activeTab else AirPlayTab.Gallery,
+                currentQueueIndex = index,
                 errorMessage = null,
             )
         }
 
         enqueueOrRunCast(
             title = item.displayName,
-            subtitle = "Photo ${index + 1} of ${queue.size}",
-            kind = AirPlayMediaKind.Photo,
+            subtitle = subtitle,
+            kind = item.kind,
+            queueIndex = index,
+            durationMs = item.durationMs,
         ) { controller ->
-            castPhotoWithFallback(
-                controller = controller,
-                uriString = item.uriString,
-                displayName = item.displayName,
-                assetKey = assetKey,
+            if (item.kind == AirPlayMediaKind.Photo) {
+                val assetKey = photoAssetKeys.getOrPut(item.uriString) { UUID.randomUUID().toString() }
+                castPhotoWithFallback(
+                    controller = controller,
+                    uriString = item.uriString,
+                    displayName = item.displayName,
+                    assetKey = assetKey,
+                )
+            } else {
+                streamLocalMedia(
+                    controller = controller,
+                    uriString = item.uriString,
+                    displayName = item.displayName,
+                    mimeType = item.mimeType,
+                )
+            }
+        }
+    }
+
+    fun nextQueueItem() {
+        val state = _uiState.value
+        val queue = state.castQueue
+        if (queue.isEmpty()) return
+        val nextIndex = when {
+            state.currentQueueIndex < 0 -> 0
+            state.currentQueueIndex < queue.lastIndex -> state.currentQueueIndex + 1
+            state.loopQueueEnabled && queue.size > 1 -> 0
+            else -> queue.lastIndex
+        }
+        if (nextIndex == state.currentQueueIndex && state.isActivelyCasting) {
+            return
+        }
+        consecutiveAutoAdvanceErrors = 0
+        castQueueItemAt(nextIndex)
+    }
+
+    fun previousQueueItem() {
+        val state = _uiState.value
+        val queue = state.castQueue
+        if (queue.isEmpty()) return
+        val prevIndex = when {
+            state.currentQueueIndex < 0 -> 0
+            state.currentQueueIndex > 0 -> state.currentQueueIndex - 1
+            state.loopQueueEnabled && queue.size > 1 -> queue.lastIndex
+            else -> 0
+        }
+        if (prevIndex == state.currentQueueIndex && state.isActivelyCasting) {
+            return
+        }
+        consecutiveAutoAdvanceErrors = 0
+        castQueueItemAt(prevIndex)
+    }
+
+    fun setAutoAdvanceEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(autoAdvanceEnabled = enabled) }
+        if (!enabled) {
+            autoAdvanceJob?.cancel()
+            autoAdvanceJob = null
+            prewarmJob?.cancel()
+            prewarmJob = null
+            return
+        }
+        val state = _uiState.value
+        val controller = activeController
+        val index = state.currentQueueIndex
+        val item = state.castQueue.getOrNull(index)
+        if (state.isActivelyCasting && controller != null && item != null) {
+            prewarmNextPhotoIfNeeded(index)
+            startAutoAdvanceWatcher(controller, index, item.kind, item.durationMs)
+        }
+    }
+
+    fun setSlideshowInterval(interval: SlideshowInterval) {
+        _uiState.update { it.copy(slideshowInterval = interval) }
+        val state = _uiState.value
+        val controller = activeController
+        val index = state.currentQueueIndex
+        val item = state.castQueue.getOrNull(index)
+        if (state.autoAdvanceEnabled &&
+            state.isActivelyCasting &&
+            controller != null &&
+            item?.kind == AirPlayMediaKind.Photo
+        ) {
+            startAutoAdvanceWatcher(controller, index, item.kind, item.durationMs)
+        }
+    }
+
+    fun setLoopQueueEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(loopQueueEnabled = enabled) }
+    }
+
+    fun onPhotosPicked(items: List<PhotoSlideItem>) {
+        if (items.isEmpty()) return
+        val mapped = items.mapIndexed { index, photo ->
+            GalleryMediaItem(
+                id = -(index + 1L),
+                uriString = photo.uriString,
+                displayName = photo.displayName,
+                mimeType = "image/jpeg",
+                kind = AirPlayMediaKind.Photo,
+                bucketId = "picked",
+                bucketName = "Picked",
+            )
+        }
+        _uiState.update {
+            it.copy(
+                castQueue = mapped,
+                currentQueueIndex = 0,
+                errorMessage = null,
             )
         }
     }
 
+    fun castPhotoAt(index: Int) {
+        castQueueItemAt(index)
+    }
+
     fun nextPhoto() {
-        val state = _uiState.value
-        val queue = state.photoQueue
-        if (queue.isEmpty()) return
-        val nextIndex = if (state.currentPhotoIndex < 0) {
-            0
-        } else {
-            (state.currentPhotoIndex + 1).coerceAtMost(queue.lastIndex)
-        }
-        if (nextIndex == state.currentPhotoIndex &&
-            state.isActivelyCasting &&
-            state.nowCastingKind == AirPlayMediaKind.Photo
-        ) {
-            return
-        }
-        castPhotoAt(nextIndex)
+        nextQueueItem()
     }
 
     fun previousPhoto() {
-        val state = _uiState.value
-        val queue = state.photoQueue
-        if (queue.isEmpty()) return
-        val prevIndex = if (state.currentPhotoIndex < 0) {
-            0
-        } else {
-            (state.currentPhotoIndex - 1).coerceAtLeast(0)
-        }
-        if (prevIndex == state.currentPhotoIndex &&
-            state.isActivelyCasting &&
-            state.nowCastingKind == AirPlayMediaKind.Photo
-        ) {
-            return
-        }
-        castPhotoAt(prevIndex)
+        previousQueueItem()
     }
 
     fun setPhotoTransition(transition: AirPlayPhotoTransition) {
@@ -957,10 +1225,12 @@ class AirPlayViewModel(
         val controller = activeController ?: return
         val state = _uiState.value
         if (!state.isConnected) return
+        val pausing = state.playbackInfo.isPlaying
+        userPausedPlayback = pausing
 
         viewModelScope.launch {
             try {
-                if (state.playbackInfo.isPlaying) {
+                if (pausing) {
                     controller.pause()
                 } else {
                     controller.play()
@@ -1005,6 +1275,7 @@ class AirPlayViewModel(
     fun stopCasting() {
         castJob?.cancel()
         castJob = null
+        cancelAutomationJobs()
         pendingCastAction = null
 
         val controller = activeController
@@ -1012,6 +1283,7 @@ class AirPlayViewModel(
 
         _uiState.update {
             it.copy(
+                autoAdvanceEnabled = false,
                 nowCastingTitle = null,
                 nowCastingSubtitle = null,
                 nowCastingKind = null,
@@ -1312,6 +1584,21 @@ class AirPlayViewModel(
         castVideoUrl(url = trimmed)
     }
 
+    fun handleSharedMediaBatch(items: List<GalleryMediaItem>) {
+        if (items.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                activeTab = AirPlayTab.Gallery,
+                errorMessage = null,
+            )
+        }
+        castQueue(
+            items = items,
+            startIndex = 0,
+            enableAutoAdvance = items.size > 1,
+        )
+    }
+
     fun handleSharedMedia(uriString: String, displayName: String, mimeType: String) {
         val (resolvedName, resolvedMime) = if (displayName.isBlank() || mimeType.isBlank()) {
             val resolved = localMediaBridge.resolveDisplayInfo(
@@ -1325,17 +1612,26 @@ class AirPlayViewModel(
         }
 
         val kind = mediaKindFromMime(resolvedMime)
-        if (kind == AirPlayMediaKind.Photo) {
-            val item = PhotoSlideItem(uriString = uriString, displayName = resolvedName)
+        if (kind == AirPlayMediaKind.Photo || kind == AirPlayMediaKind.Video) {
+            val item = GalleryMediaItem(
+                id = -1L,
+                uriString = uriString,
+                displayName = resolvedName,
+                mimeType = resolvedMime,
+                kind = kind,
+                bucketId = "shared",
+                bucketName = "Shared",
+            )
             _uiState.update {
                 it.copy(
-                    activeTab = AirPlayTab.Photos,
-                    photoQueue = listOf(item),
-                    currentPhotoIndex = 0,
+                    activeTab = AirPlayTab.Gallery,
+                    castQueue = listOf(item),
+                    currentQueueIndex = 0,
+                    autoAdvanceEnabled = false,
                     errorMessage = null,
                 )
             }
-            castPhotoAt(0)
+            castQueueItemAt(0)
         } else {
             _uiState.update {
                 it.copy(
@@ -1369,12 +1665,16 @@ class AirPlayViewModel(
         title: String,
         subtitle: String?,
         kind: AirPlayMediaKind,
+        queueIndex: Int? = null,
+        durationMs: Long = 0L,
         block: suspend (AirPlayController) -> Unit,
     ) {
         val action = PendingCastAction(
             title = title,
             subtitle = subtitle,
             kind = kind,
+            queueIndex = queueIndex,
+            durationMs = durationMs,
             block = block,
         )
 
@@ -1446,6 +1746,14 @@ class AirPlayViewModel(
                         nowCastingKind = action.kind,
                     )
                 }
+                val qIndex = action.queueIndex
+                if (qIndex != null) {
+                    consecutiveAutoAdvanceErrors = 0
+                    if (_uiState.value.autoAdvanceEnabled) {
+                        prewarmNextPhotoIfNeeded(qIndex)
+                        startAutoAdvanceWatcher(controller, qIndex, action.kind, action.durationMs)
+                    }
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -1474,12 +1782,7 @@ class AirPlayViewModel(
                         return
                     }
                 }
-                _uiState.update {
-                    it.copy(
-                        isCastingBusy = false,
-                        errorMessage = e.message ?: "Failed to cast ${action.title}",
-                    )
-                }
+                handleCastItemFailure(action, e.message ?: "Failed to cast ${action.title}")
             }
         } catch (e: AirPlayException.ConnectionFailed) {
             if (activeController === controller) {
@@ -1526,6 +1829,7 @@ class AirPlayViewModel(
                             _uiState.update {
                                 it.copy(
                                     isCastingBusy = false,
+                                    autoAdvanceEnabled = if (action.queueIndex != null) false else it.autoAdvanceEnabled,
                                     errorMessage = re.message ?: "Failed to cast ${action.title}",
                                 )
                             }
@@ -1536,6 +1840,7 @@ class AirPlayViewModel(
                 _uiState.update {
                     it.copy(
                         isCastingBusy = false,
+                        autoAdvanceEnabled = if (action.queueIndex != null) false else it.autoAdvanceEnabled,
                         errorMessage = e.message ?: "Failed to cast ${action.title}",
                     )
                 }
@@ -1543,14 +1848,200 @@ class AirPlayViewModel(
         } catch (e: Throwable) {
             if (e is VirtualMachineError) throw e
             if (activeController === controller) {
-                _uiState.update {
-                    it.copy(
-                        isCastingBusy = false,
-                        errorMessage = e.message ?: "Failed to cast ${action.title}",
-                    )
+                handleCastItemFailure(action, e.message ?: "Failed to cast ${action.title}")
+            }
+        }
+    }
+
+    private fun handleCastItemFailure(action: PendingCastAction, fallbackMessage: String) {
+        val qIndex = action.queueIndex
+        if (_uiState.value.autoAdvanceEnabled &&
+            qIndex != null &&
+            consecutiveAutoAdvanceErrors < MAX_CONSECUTIVE_AUTO_SKIP_ERRORS
+        ) {
+            consecutiveAutoAdvanceErrors++
+            _uiState.update {
+                it.copy(
+                    isCastingBusy = false,
+                    statusToast = "Skipped ${action.title}",
+                )
+            }
+            autoAdvanceJob?.cancel()
+            autoAdvanceJob = viewModelScope.launch {
+                delay(AUTO_SKIP_DELAY_MS)
+                advanceAutoPlayNext(expectedIndex = qIndex)
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    isCastingBusy = false,
+                    autoAdvanceEnabled = if (qIndex != null) false else it.autoAdvanceEnabled,
+                    errorMessage = fallbackMessage,
+                )
+            }
+        }
+    }
+
+    private suspend fun streamLocalMedia(
+        controller: AirPlayController,
+        uriString: String,
+        displayName: String,
+        mimeType: String,
+    ) {
+        if (_uiState.value.isDemoMode) {
+            val safeName = displayName.replace(" ", "%20")
+            controller.playUrl("http://${DemoAirPlayController.DEMO_HOST}/media/$safeName")
+            return
+        }
+        val lanIp = lanAddressResolver.resolveLanIpv4()
+            ?: throw IllegalStateException(
+                "Unable to determine phone Wi-Fi IP address. Connect to the same Wi-Fi network as your Apple TV.",
+            )
+        val source = localMediaBridge.createMediaSource(
+            uriString = uriString,
+            displayName = displayName,
+            mimeType = mimeType,
+        )
+        val server = ensureMediaServerStarted()
+        val previousToken = activeMediaToken
+        val newToken = server.register(source)
+        activeMediaToken = newToken
+        try {
+            val streamUrl = server.buildUrl(lanIp, newToken)
+            controller.playUrl(streamUrl)
+        } catch (t: Throwable) {
+            server.unregister(newToken)
+            if (activeMediaToken == newToken) {
+                activeMediaToken = previousToken
+            }
+            throw t
+        }
+        if (previousToken != null && previousToken != newToken) {
+            server.unregister(previousToken)
+        }
+    }
+
+    private fun cancelAutomationJobs() {
+        autoAdvanceJob?.cancel()
+        autoAdvanceJob = null
+        prewarmJob?.cancel()
+        prewarmJob = null
+        userPausedPlayback = false
+    }
+
+    private fun prewarmNextPhotoIfNeeded(currentIndex: Int) {
+        val state = _uiState.value
+        if (!state.autoAdvanceEnabled || state.isDemoMode) return
+        val queue = state.castQueue
+        val nextIndex = when {
+            currentIndex < queue.lastIndex -> currentIndex + 1
+            state.loopQueueEnabled && queue.size > 1 -> 0
+            else -> return
+        }
+        val nextItem = queue[nextIndex]
+        if (nextItem.kind != AirPlayMediaKind.Photo) return
+        val serverInfo = (state.connectionState as? AirPlayConnectionState.Connected)?.serverInfo
+        val useStillVideo = putPhotoFallbackActive ||
+            (serverInfo != null && serverInfo.features != 0L && !serverInfo.supportsPhoto)
+        if (!useStillVideo) return
+
+        prewarmJob?.cancel()
+        prewarmJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                localMediaBridge.createStillPhotoVideoSource(
+                    uriString = nextItem.uriString,
+                    displayName = nextItem.displayName,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Best-effort pre-warm; errors surface when actually casting that item.
+            }
+        }
+    }
+
+    private fun startAutoAdvanceWatcher(
+        controller: AirPlayController,
+        index: Int,
+        kind: AirPlayMediaKind,
+        durationMs: Long,
+    ) {
+        autoAdvanceJob?.cancel()
+        val stateSnapshot = _uiState.value
+        if (!stateSnapshot.autoAdvanceEnabled || stateSnapshot.castQueue.size <= 1) {
+            return
+        }
+
+        autoAdvanceJob = viewModelScope.launch {
+            if (kind == AirPlayMediaKind.Photo) {
+                delay(_uiState.value.slideshowInterval.seconds * 1_000L)
+                if (_uiState.value.autoAdvanceEnabled &&
+                    _uiState.value.currentQueueIndex == index &&
+                    activeController === controller
+                ) {
+                    advanceAutoPlayNext(expectedIndex = index)
+                }
+            } else {
+                var observedPlaying = false
+                controller.playbackInfo.collect { info ->
+                    if (!_uiState.value.autoAdvanceEnabled ||
+                        _uiState.value.currentQueueIndex != index ||
+                        activeController !== controller
+                    ) {
+                        throw CancellationException("Auto-advance watcher stopped")
+                    }
+                    if (userPausedPlayback) {
+                        return@collect
+                    }
+                    val effectiveDuration = if (info.durationSeconds > 0.5) {
+                        info.durationSeconds
+                    } else {
+                        durationMs / 1_000.0
+                    }
+                    if (info.isPlaying && (info.positionSeconds > 0.2 || info.durationSeconds > 0.5 || effectiveDuration > 0.5)) {
+                        observedPlaying = true
+                    }
+                    val completed = info.finished ||
+                        (observedPlaying && effectiveDuration > 1.0 && !info.isPlaying && info.positionSeconds >= (effectiveDuration - 0.75)) ||
+                        (observedPlaying && info.durationSeconds == 0.0 && !info.isPlaying && !info.readyToPlay && info.positionSeconds == 0.0)
+                    if (completed) {
+                        delay(VIDEO_END_ADVANCE_DELAY_MS)
+                        if (!userPausedPlayback &&
+                            _uiState.value.autoAdvanceEnabled &&
+                            _uiState.value.currentQueueIndex == index &&
+                            activeController === controller
+                        ) {
+                            advanceAutoPlayNext(expectedIndex = index)
+                        }
+                        throw CancellationException("Auto-advance triggered")
+                    }
                 }
             }
         }
+    }
+
+    private fun advanceAutoPlayNext(expectedIndex: Int) {
+        val state = _uiState.value
+        if (!state.autoAdvanceEnabled || state.currentQueueIndex != expectedIndex || state.isCastingBusy) {
+            return
+        }
+        val queue = state.castQueue
+        val nextIndex = when {
+            expectedIndex < queue.lastIndex -> expectedIndex + 1
+            state.loopQueueEnabled && queue.size > 1 -> 0
+            else -> {
+                autoAdvanceJob = null
+                _uiState.update {
+                    it.copy(
+                        autoAdvanceEnabled = false,
+                        statusToast = "Finished casting all ${queue.size} items",
+                    )
+                }
+                return
+            }
+        }
+        autoAdvanceJob = null
+        castQueueItemAt(nextIndex)
     }
 
     private fun launchPairedProbes(devices: List<PairedAppleTv>) {
@@ -1960,6 +2451,8 @@ class AirPlayViewModel(
         companionDiscoveryJob?.cancel()
         probeJob?.cancel()
         pinPairingJob?.cancel()
+        galleryLoadJob?.cancel()
+        cancelAutomationJobs()
         val session = activePinSession
         activePinSession = null
         val controller = detachController()
@@ -1982,5 +2475,8 @@ class AirPlayViewModel(
     companion object {
         const val DEFAULT_AIRPLAY_PORT = 7000
         private val PHOTO_FALLBACK_STATUS_CODES = setOf(404, 405, 500, 501)
+        private const val MAX_CONSECUTIVE_AUTO_SKIP_ERRORS = 3
+        private const val AUTO_SKIP_DELAY_MS = 500L
+        private const val VIDEO_END_ADVANCE_DELAY_MS = 400L
     }
 }

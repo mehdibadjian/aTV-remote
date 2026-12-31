@@ -1,8 +1,10 @@
 package com.atvremote.app
 
 import android.app.Application
+import com.atvremote.app.airplay.AndroidDeviceGalleryRepository
 import com.atvremote.app.airplay.AndroidLanAddressResolver
 import com.atvremote.app.airplay.AndroidLocalMediaBridge
+import com.atvremote.app.airplay.DeviceGalleryRepository
 import com.atvremote.app.airplay.LanAddressResolver
 import com.atvremote.app.airplay.LocalMediaBridge
 import com.atvremote.core.airplay.AirPlayClient
@@ -39,6 +41,10 @@ class AtvRemoteApp : Application() {
 
     val localMediaBridge: LocalMediaBridge by lazy {
         AndroidLocalMediaBridge(this)
+    }
+
+    val galleryRepository: DeviceGalleryRepository by lazy {
+        AndroidDeviceGalleryRepository(this)
     }
 
     val lanAddressResolver: LanAddressResolver by lazy {

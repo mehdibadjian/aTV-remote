@@ -1,7 +1,12 @@
 package com.atvremote.app.viewmodel
 
+import com.atvremote.app.airplay.DeviceGalleryRepository
+import com.atvremote.app.airplay.GalleryMediaFilter
+import com.atvremote.app.airplay.GalleryMediaItem
+import com.atvremote.app.airplay.GalleryPermissionState
 import com.atvremote.app.airplay.LanAddressResolver
 import com.atvremote.app.airplay.LocalMediaBridge
+import com.atvremote.app.airplay.SlideshowInterval
 import com.atvremote.app.demo.DemoAirPlayController
 import com.atvremote.core.airplay.AirPlayConnectionState
 import com.atvremote.core.airplay.AirPlayController
@@ -31,8 +36,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -403,7 +410,7 @@ class AirPlayViewModelTest {
         advanceUntilIdle()
 
         // Share URL -> switches to VideoUrl, populates urlInput, casts
-        vm.selectTab(AirPlayTab.Photos)
+        vm.selectTab(AirPlayTab.Gallery)
         val sharedUrl = "https://cdn.example.com/clip.m3u8"
         vm.handleSharedUrl(sharedUrl)
         advanceUntilIdle()
@@ -412,17 +419,17 @@ class AirPlayViewModelTest {
         assertEquals(sharedUrl, vm.uiState.value.urlInput)
         assertEquals(listOf(sharedUrl), controller.playedUrls)
 
-        // Share photo -> switches to Photos, populates queue, casts photo
+        // Share photo -> switches to Gallery, populates queue, casts photo
         vm.handleSharedMedia("content://share/photo1", "SharedPhoto.jpg", "image/jpeg")
         advanceUntilIdle()
 
-        assertEquals(AirPlayTab.Photos, vm.uiState.value.activeTab)
+        assertEquals(AirPlayTab.Gallery, vm.uiState.value.activeTab)
         assertEquals(1, vm.uiState.value.photoQueue.size)
         assertEquals(0, vm.uiState.value.currentPhotoIndex)
         assertEquals("SharedPhoto.jpg", vm.uiState.value.nowCastingTitle)
         assertEquals(1, controller.castedPhotos.size)
 
-        // Share audio/video -> switches to LocalMedia, populates selection, casts via HTTP server
+        // Share audio -> switches to LocalMedia, populates selection, casts via HTTP server
         vm.handleSharedMedia("content://share/audio1", "Track.mp3", "audio/mpeg")
         awaitCondition { controller.playedUrls.size == 2 && !vm.uiState.value.isCastingBusy }
 
@@ -430,6 +437,15 @@ class AirPlayViewModelTest {
         assertEquals("Track.mp3", vm.uiState.value.selectedLocalMedia?.displayName)
         assertEquals(AirPlayMediaKind.Audio, vm.uiState.value.selectedLocalMedia?.kind)
         assertEquals("Track.mp3", vm.uiState.value.nowCastingTitle)
+
+        // Share video -> switches to Gallery, populates 1-item queue, casts via HTTP server
+        vm.handleSharedMedia("content://share/video1", "Clip.mp4", "video/mp4")
+        awaitCondition { controller.playedUrls.size == 3 && !vm.uiState.value.isCastingBusy }
+
+        assertEquals(AirPlayTab.Gallery, vm.uiState.value.activeTab)
+        assertEquals(1, vm.uiState.value.castQueue.size)
+        assertEquals(AirPlayMediaKind.Video, vm.uiState.value.nowCastingKind)
+        assertEquals("Clip.mp4", vm.uiState.value.nowCastingTitle)
 
         vm.stopCasting()
         awaitCondition { controller.stopCalls == 1 }
@@ -744,6 +760,268 @@ class AirPlayViewModelTest {
         }
     }
 
+    @Test
+    fun galleryLoad_filtersByTypeAndAlbum_andCastAllAutoAdvancesThroughMixedPhotosAndVideos() = runTest(testDispatcher) {
+        val controller = FakeAirPlayController()
+        val bridge = FakeLocalMediaBridge()
+        val galleryItems = listOf(
+            GalleryMediaItem(1L, "content://gallery/p1", "Beach.jpg", "image/jpeg", AirPlayMediaKind.Photo, "camera", "Camera", 300L),
+            GalleryMediaItem(2L, "content://gallery/v1", "Waves.mp4", "video/mp4", AirPlayMediaKind.Video, "camera", "Camera", 200L, durationMs = 30_000L),
+            GalleryMediaItem(3L, "content://gallery/p2", "Sunset.jpg", "image/jpeg", AirPlayMediaKind.Photo, "trips", "Trips", 100L),
+        )
+        var createdServer: LocalMediaHttpServer? = null
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = FakeAirPlayDiscovery(),
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = bridge,
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+            mediaServerFactory = {
+                LocalMediaHttpServer(bindAddress = "127.0.0.1", port = 0).also { createdServer = it }
+            },
+            galleryRepository = FakeGalleryRepository(galleryItems),
+        )
+
+        try {
+            vm.selectReceiver(sampleDiscoveredAirPlay("tv-gal", "Living Room TV", "192.168.1.45"))
+            advanceUntilIdle()
+
+            vm.updateGalleryPermission(GalleryPermissionState.FullGranted)
+            awaitCondition { vm.uiState.value.galleryItems.size == 3 && !vm.uiState.value.isLoadingGallery }
+            assertEquals(3, vm.uiState.value.galleryAlbums.size)
+            assertEquals("Camera", vm.uiState.value.galleryAlbums[1].name)
+
+            vm.setGalleryFilter(GalleryMediaFilter.Videos)
+            assertEquals(listOf("Waves.mp4"), vm.uiState.value.visibleGalleryItems.map { it.displayName })
+            vm.setGalleryFilter(GalleryMediaFilter.All)
+            vm.selectGalleryAlbum("trips")
+            assertEquals(listOf("Sunset.jpg"), vm.uiState.value.visibleGalleryItems.map { it.displayName })
+            vm.selectGalleryAlbum("")
+            assertEquals(3, vm.uiState.value.visibleGalleryItems.size)
+
+            vm.setSlideshowInterval(SlideshowInterval.Fast)
+            vm.castAllVisibleGallery()
+            awaitCurrentCondition { controller.castedPhotos.size == 1 && !vm.uiState.value.isCastingBusy }
+            assertTrue(vm.uiState.value.autoAdvanceEnabled)
+            assertEquals("Beach.jpg", vm.uiState.value.nowCastingTitle)
+
+            // Photo 1 advances after 4s to Video 2
+            advanceTimeBy(4_050L)
+            awaitCurrentCondition { controller.playedUrls.size == 1 && !vm.uiState.value.isCastingBusy }
+            assertEquals("Waves.mp4", vm.uiState.value.nowCastingTitle)
+            assertEquals(AirPlayMediaKind.Video, vm.uiState.value.nowCastingKind)
+
+            // Video 2 finishes -> advances to Photo 3
+            controller.emitPlaybackInfo(
+                AirPlayPlaybackInfo(durationSeconds = 30.0, positionSeconds = 30.0, rate = 0.0, finished = true),
+            )
+            advanceTimeBy(450L)
+            awaitCurrentCondition { controller.castedPhotos.size == 2 && !vm.uiState.value.isCastingBusy }
+            assertEquals("Sunset.jpg", vm.uiState.value.nowCastingTitle)
+
+            // Photo 3 finishes -> stops auto-advance with completion toast
+            advanceTimeBy(4_050L)
+            runCurrent()
+            assertFalse(vm.uiState.value.autoAdvanceEnabled)
+            assertEquals("Finished casting all 3 items", vm.uiState.value.statusToast)
+
+            vm.disconnect()
+            awaitCondition { controller.connectionState.value == AirPlayConnectionState.Disconnected }
+        } finally {
+            createdServer?.close()
+        }
+    }
+
+    @Test
+    fun galleryCast_manualPauseDoesNotAutoAdvanceVideo() = runTest(testDispatcher) {
+        val controller = FakeAirPlayController()
+        val items = listOf(
+            GalleryMediaItem(1L, "content://gallery/v1", "First.mp4", "video/mp4", AirPlayMediaKind.Video, durationMs = 60_000L),
+            GalleryMediaItem(2L, "content://gallery/p2", "Second.jpg", "image/jpeg", AirPlayMediaKind.Photo),
+        )
+        var createdServer: LocalMediaHttpServer? = null
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = FakeAirPlayDiscovery(),
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+            mediaServerFactory = {
+                LocalMediaHttpServer(bindAddress = "127.0.0.1", port = 0).also { createdServer = it }
+            },
+            galleryRepository = FakeGalleryRepository(items),
+        )
+
+        try {
+            vm.selectReceiver(sampleDiscoveredAirPlay("tv-pause", "Den TV", "192.168.1.45"))
+            advanceUntilIdle()
+            vm.castQueue(items, startIndex = 0, enableAutoAdvance = true)
+            awaitCurrentCondition { controller.playedUrls.size == 1 && !vm.uiState.value.isCastingBusy }
+
+            // User manually pauses mid-video
+            vm.togglePlayPause()
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertFalse(vm.uiState.value.playbackInfo.isPlaying)
+            assertEquals(0, vm.uiState.value.currentQueueIndex)
+            assertEquals(0, controller.castedPhotos.size)
+
+            vm.disconnect()
+            awaitCondition { controller.connectionState.value == AirPlayConnectionState.Disconnected }
+        } finally {
+            createdServer?.close()
+        }
+    }
+
+    @Test
+    fun galleryMultiSelect_castsOnlySelectedSubsetAndSupportsLoop() = runTest(testDispatcher) {
+        val controller = FakeAirPlayController()
+        val items = listOf(
+            GalleryMediaItem(1L, "content://g/1", "A.jpg", "image/jpeg", AirPlayMediaKind.Photo),
+            GalleryMediaItem(2L, "content://g/2", "B.jpg", "image/jpeg", AirPlayMediaKind.Photo),
+            GalleryMediaItem(3L, "content://g/3", "C.jpg", "image/jpeg", AirPlayMediaKind.Photo),
+        )
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = FakeAirPlayDiscovery(),
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+            galleryRepository = FakeGalleryRepository(items),
+        )
+
+        vm.selectReceiver(sampleDiscoveredAirPlay("tv-sel", "Bedroom TV", "192.168.1.46"))
+        advanceUntilIdle()
+        vm.updateGalleryPermission(GalleryPermissionState.FullGranted)
+        awaitCurrentCondition { vm.uiState.value.galleryItems.size == 3 }
+
+        vm.toggleSelectionMode(true)
+        vm.toggleGalleryItemSelection("content://g/1")
+        vm.toggleGalleryItemSelection("content://g/3")
+        vm.castSelectedGalleryItems()
+        advanceTimeBy(10L)
+        runCurrent()
+
+        assertFalse(vm.uiState.value.isSelectionMode)
+        assertEquals(listOf("A.jpg", "C.jpg"), vm.uiState.value.castQueue.map { it.displayName })
+        assertEquals(0, vm.uiState.value.currentQueueIndex)
+        assertEquals("A.jpg", vm.uiState.value.nowCastingTitle)
+
+        vm.setLoopQueueEnabled(true)
+        vm.previousQueueItem()
+        runCurrent()
+        assertEquals(1, vm.uiState.value.currentQueueIndex)
+        assertEquals("C.jpg", vm.uiState.value.nowCastingTitle)
+
+        vm.nextQueueItem()
+        runCurrent()
+        assertEquals(0, vm.uiState.value.currentQueueIndex)
+        assertEquals("A.jpg", vm.uiState.value.nowCastingTitle)
+
+        vm.stopCasting()
+        runCurrent()
+        assertFalse(vm.uiState.value.autoAdvanceEnabled)
+    }
+
+    @Test
+    fun handleSharedMediaBatch_castsMixedPhotosAndVideosWithAutoAdvance() = runTest(testDispatcher) {
+        val controller = FakeAirPlayController()
+        var createdServer: LocalMediaHttpServer? = null
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = FakeAirPlayDiscovery(),
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+            mediaServerFactory = {
+                LocalMediaHttpServer(bindAddress = "127.0.0.1", port = 0).also { createdServer = it }
+            },
+        )
+
+        try {
+            vm.selectReceiver(sampleDiscoveredAirPlay("tv-batch", "Office TV", "192.168.1.55"))
+            advanceUntilIdle()
+            val batch = listOf(
+                GalleryMediaItem(-1L, "content://share/p1", "Shared1.jpg", "image/jpeg", AirPlayMediaKind.Photo),
+                GalleryMediaItem(-2L, "content://share/v1", "Shared2.mp4", "video/mp4", AirPlayMediaKind.Video),
+            )
+            vm.handleSharedMediaBatch(batch)
+            runCurrent()
+
+            assertEquals(AirPlayTab.Gallery, vm.uiState.value.activeTab)
+            assertTrue(vm.uiState.value.autoAdvanceEnabled)
+            assertEquals(2, vm.uiState.value.castQueue.size)
+            assertEquals("Shared1.jpg", vm.uiState.value.nowCastingTitle)
+
+            vm.disconnect()
+            awaitCondition { controller.connectionState.value == AirPlayConnectionState.Disconnected }
+        } finally {
+            createdServer?.close()
+        }
+    }
+
+    @Test
+    fun galleryAutoAdvance_skipsSingleBrokenItemAndContinuesQueue() = runTest(testDispatcher) {
+        var photoAttempt = 0
+        val controller = FakeAirPlayController(
+            onCastPhoto = {
+                photoAttempt++
+                if (photoAttempt == 1) {
+                    throw IOException("Corrupt photo file")
+                }
+            },
+        )
+        val items = listOf(
+            GalleryMediaItem(1L, "content://g/broken", "Broken.jpg", "image/jpeg", AirPlayMediaKind.Photo),
+            GalleryMediaItem(2L, "content://g/good", "Good.jpg", "image/jpeg", AirPlayMediaKind.Photo),
+        )
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = FakeAirPlayDiscovery(),
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+        )
+
+        vm.selectReceiver(sampleDiscoveredAirPlay("tv-skip", "TV", "192.168.1.60"))
+        advanceUntilIdle()
+        vm.castQueue(items, startIndex = 0, enableAutoAdvance = true)
+        runCurrent()
+
+        assertEquals("Skipped Broken.jpg", vm.uiState.value.statusToast)
+        assertTrue(vm.uiState.value.autoAdvanceEnabled)
+
+        advanceTimeBy(550L)
+        runCurrent()
+        assertEquals(2, photoAttempt)
+        assertEquals(1, vm.uiState.value.currentQueueIndex)
+        assertEquals("Good.jpg", vm.uiState.value.nowCastingTitle)
+        assertNull(vm.uiState.value.errorMessage)
+
+        vm.stopCasting()
+        runCurrent()
+    }
+
+    private fun TestScope.awaitCurrentCondition(
+        timeoutMs: Long = 2_000L,
+        predicate: () -> Boolean,
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!predicate()) {
+            runCurrent()
+            if (predicate()) return
+            if (System.currentTimeMillis() >= deadline) {
+                throw AssertionError("Timed out waiting for condition after ${timeoutMs}ms")
+            }
+            Thread.sleep(10L)
+        }
+    }
+
     private fun TestScope.awaitCondition(
         timeoutMs: Long = 2_000L,
         predicate: () -> Boolean,
@@ -760,6 +1038,12 @@ class AirPlayViewModelTest {
     }
 
     // ---- Fakes ----
+
+    private class FakeGalleryRepository(
+        private val items: List<GalleryMediaItem>,
+    ) : DeviceGalleryRepository {
+        override suspend fun loadGalleryMedia(limit: Int): List<GalleryMediaItem> = items.take(limit)
+    }
 
     private class FakeAirPlayDiscovery : AirPlayDiscovery {
         private val devicesFlow = MutableStateFlow<List<DiscoveredAirPlayDevice>>(emptyList())
@@ -858,6 +1142,10 @@ class AirPlayViewModelTest {
         val playedUrls = mutableListOf<String>()
         val castedPhotos = mutableListOf<CastedPhotoCall>()
         var stopCalls = 0
+
+        fun emitPlaybackInfo(info: AirPlayPlaybackInfo) {
+            _playbackInfo.value = info
+        }
 
         override suspend fun connect(
             host: String,

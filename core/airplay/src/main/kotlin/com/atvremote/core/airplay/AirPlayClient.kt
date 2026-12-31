@@ -270,6 +270,13 @@ class AirPlayClient : AirPlayController {
             resp = conn.request("POST", "/play", headers = textHeaders, body = textBody)
         }
         ensureSuccess(resp, "POST /play")
+        _playbackInfo.value = AirPlayPlaybackInfo(
+            rate = 1.0,
+            readyToPlay = true,
+            playbackBufferEmpty = false,
+            playbackLikelyToKeepUp = true,
+            finished = false,
+        )
         startLegacyPolling()
     }
 
@@ -327,7 +334,10 @@ class AirPlayClient : AirPlayController {
             )
             val resp = sendPlayQueueCommand(conn, sessionId, command)
             ensureSuccess(resp, "POST /command seek")
-            _playbackInfo.value = _playbackInfo.value.copy(positionSeconds = positionSeconds.coerceAtLeast(0.0))
+            _playbackInfo.value = _playbackInfo.value.copy(
+                positionSeconds = positionSeconds.coerceAtLeast(0.0),
+                finished = false,
+            )
             return
         }
         val formatted = String.format(Locale.US, "%.6f", positionSeconds)
@@ -715,7 +725,12 @@ class AirPlayClient : AirPlayController {
         }
         ackToComplete?.complete(Unit)
 
-        _playbackInfo.value = AirPlayPlistCodec.applyPlayQueueEvent(event, _playbackInfo.value)
+        val currentUuid = activePlayQueueItemUuid
+        val eventItemUuid = (event["item"] as? Map<*, *>)?.get("uuid") as? String
+            ?: ((event["params"] as? Map<*, *>)?.get("item") as? Map<*, *>)?.get("uuid") as? String
+        if (currentUuid == null || eventItemUuid == null || eventItemUuid == currentUuid) {
+            _playbackInfo.value = AirPlayPlistCodec.applyPlayQueueEvent(event, _playbackInfo.value)
+        }
 
         if (event["kind"] == "response") {
             val msgId = (event["messageID"] as? Number)?.toLong()

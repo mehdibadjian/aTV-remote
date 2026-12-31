@@ -105,14 +105,22 @@ object AirPlayPlistCodec {
                         rate = explicitRate ?: if (merged.rate > 0.01) merged.rate else 1.0,
                         readyToPlay = true,
                         playbackBufferEmpty = false,
+                        finished = false,
                     )
                     "paused" -> merged.copy(
                         rate = 0.0,
                         readyToPlay = true,
+                        finished = merged.finished,
                     )
-                    "stopped", "ended" -> merged.copy(
+                    "ended" -> merged.copy(
                         rate = 0.0,
                         readyToPlay = false,
+                        finished = true,
+                    )
+                    "stopped" -> merged.copy(
+                        rate = 0.0,
+                        readyToPlay = false,
+                        finished = merged.finished,
                     )
                     "readytoplay" -> merged.copy(readyToPlay = true)
                     "loading" -> merged.copy(playbackBufferEmpty = true)
@@ -125,7 +133,10 @@ object AirPlayPlistCodec {
                     next = next.copy(positionSeconds = pos)
                 }
                 when (name) {
-                    "itemplayedtoend", "itemremoved" -> {
+                    "itemplayedtoend" -> {
+                        next = next.copy(rate = 0.0, readyToPlay = false, finished = true)
+                    }
+                    "itemremoved" -> {
                         next = next.copy(rate = 0.0, readyToPlay = false)
                     }
                     "playbacklikelytokeepup" -> {
