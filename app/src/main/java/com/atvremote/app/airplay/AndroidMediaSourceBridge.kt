@@ -4,11 +4,15 @@ import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import androidx.annotation.RequiresApi
 import com.atvremote.core.airplay.ByteArrayMediaSource
 import com.atvremote.core.airplay.MediaContentSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -120,43 +124,18 @@ class AndroidLocalMediaBridge(
         quality: Int,
     ): ByteArray = withContext(Dispatchers.IO) {
         val uri = Uri.parse(uriString)
-        val bounds = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
-        } ?: throw IOException("Unable to open photo stream for $uriString")
-
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            throw IOException("Unsupported or unreadable image format")
-        }
-
-        val maxEdge = maxOf(bounds.outWidth, bounds.outHeight)
-        var sampleSize = 1
-        if (maxDimensionPx > 0 && maxEdge > maxDimensionPx) {
-            while ((maxEdge / sampleSize) > maxDimensionPx) {
-                sampleSize *= 2
+        val outputBitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                decodeWithImageDecoder(uri, maxDimensionPx)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: VirtualMachineError) {
+                throw e
+            } catch (_: Throwable) {
+                decodeWithBitmapFactory(uri, uriString, maxDimensionPx)
             }
-        }
-
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-        }
-        val decoded = contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: throw IOException("Unable to decode photo for $uriString")
-
-        val outputBitmap = if (maxDimensionPx > 0 && maxOf(decoded.width, decoded.height) > maxDimensionPx) {
-            val scale = maxDimensionPx.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
-            val targetW = maxOf(1, (decoded.width * scale).toInt())
-            val targetH = maxOf(1, (decoded.height * scale).toInt())
-            val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-            if (scaled !== decoded) {
-                decoded.recycle()
-            }
-            scaled
         } else {
-            decoded
+            decodeWithBitmapFactory(uri, uriString, maxDimensionPx)
         }
 
         try {
@@ -168,6 +147,63 @@ class AndroidLocalMediaBridge(
             out.toByteArray()
         } finally {
             outputBitmap.recycle()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeWithImageDecoder(uri: Uri, maxDimensionPx: Int): Bitmap {
+        val source = ImageDecoder.createSource(contentResolver, uri)
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val (targetW, targetH) = computeTargetDimensions(
+                width = info.size.width,
+                height = info.size.height,
+                maxDimensionPx = maxDimensionPx,
+            )
+            if (targetW != info.size.width || targetH != info.size.height) {
+                decoder.setTargetSize(targetW, targetH)
+            }
+        }
+    }
+
+    private fun decodeWithBitmapFactory(
+        uri: Uri,
+        uriString: String,
+        maxDimensionPx: Int,
+    ): Bitmap {
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        // BitmapFactory.decodeStream always returns null when inJustDecodeBounds is true,
+        // so check stream availability before calling use() to avoid false stream-open errors.
+        val boundsStream = contentResolver.openInputStream(uri)
+            ?: throw IOException("Unable to open photo stream for $uriString")
+        boundsStream.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        }
+
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IOException("Unsupported or unreadable image format")
+        }
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimensionPx)
+        }
+        val decodeStream = contentResolver.openInputStream(uri)
+            ?: throw IOException("Unable to open photo stream for $uriString")
+        val decoded = decodeStream.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOptions)
+        } ?: throw IOException("Unable to decode photo for $uriString")
+
+        val (targetW, targetH) = computeTargetDimensions(decoded.width, decoded.height, maxDimensionPx)
+        return if (targetW != decoded.width || targetH != decoded.height) {
+            val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+            if (scaled !== decoded) {
+                decoded.recycle()
+            }
+            scaled
+        } else {
+            decoded
         }
     }
 
@@ -310,4 +346,27 @@ class AndroidLocalMediaBridge(
     companion object {
         private const val MAX_IN_MEMORY_MEDIA_BYTES = 64 * 1024 * 1024
     }
+}
+
+internal fun computeTargetDimensions(width: Int, height: Int, maxDimensionPx: Int): Pair<Int, Int> {
+    if (width <= 0 || height <= 0 || maxDimensionPx <= 0) return width to height
+    val maxEdge = maxOf(width, height)
+    if (maxEdge <= maxDimensionPx) return width to height
+    return if (width >= height) {
+        val targetH = maxOf(1, ((height.toLong() * maxDimensionPx.toLong() + maxEdge / 2) / maxEdge).toInt())
+        maxDimensionPx to targetH
+    } else {
+        val targetW = maxOf(1, ((width.toLong() * maxDimensionPx.toLong() + maxEdge / 2) / maxEdge).toInt())
+        targetW to maxDimensionPx
+    }
+}
+
+internal fun computeInSampleSize(width: Int, height: Int, maxDimensionPx: Int): Int {
+    if (width <= 0 || height <= 0 || maxDimensionPx <= 0) return 1
+    val maxEdge = maxOf(width, height)
+    var sampleSize = 1
+    while ((maxEdge / (sampleSize * 2)) >= maxDimensionPx) {
+        sampleSize *= 2
+    }
+    return sampleSize
 }

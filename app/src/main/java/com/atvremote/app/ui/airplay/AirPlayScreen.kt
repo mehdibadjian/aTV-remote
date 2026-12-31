@@ -1,6 +1,7 @@
 package com.atvremote.app.ui.airplay
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -158,6 +159,12 @@ fun AirPlayScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             val displayName = resolveDisplayName(context, uri) ?: "Selected Media"
             val mimeType = context.contentResolver.getType(uri) ?: "video/mp4"
             viewModel.onLocalMediaPicked(
@@ -173,6 +180,12 @@ fun AirPlayScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             val items = uris.mapIndexed { index, uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
                 PhotoSlideItem(
                     uriString = uri.toString(),
                     displayName = resolveDisplayName(context, uri) ?: "Photo ${index + 1}",
@@ -358,9 +371,9 @@ private fun AirPlayTopBar(
     onClose: () -> Unit,
 ) {
     val dotColor = when {
-        state.errorMessage != null -> AtvColors.Red
         state.isDemoMode && state.isConnected -> AtvColors.Cyan
         state.connectionState is AirPlayConnectionState.Connected -> AtvColors.Green
+        state.errorMessage != null -> AtvColors.Red
         state.connectionState is AirPlayConnectionState.Connecting ||
             state.connectionState is AirPlayConnectionState.PinRequired -> AtvColors.Amber
         state.connectionState is AirPlayConnectionState.Error -> AtvColors.Red
@@ -497,7 +510,7 @@ private fun AirPlayStatusBanner(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (state.selectedTarget != null) {
+                    if (!state.isConnected && state.selectedTarget != null) {
                         TextButton(
                             onClick = onConnectSelected,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
