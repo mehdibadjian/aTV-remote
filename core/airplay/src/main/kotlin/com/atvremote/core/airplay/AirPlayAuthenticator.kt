@@ -399,7 +399,7 @@ object AirPlayAuthenticator {
             }
         }
         when (response.statusCode) {
-            401, 403 -> {
+            401, 403, 470 -> {
                 if (isPinStage) {
                     throw AirPlayException.InvalidPin("Incorrect AirPlay PIN (HTTP ${response.statusCode} at $context)")
                 } else {

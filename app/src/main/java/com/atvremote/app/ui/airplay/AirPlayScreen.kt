@@ -225,6 +225,7 @@ fun AirPlayScreen(
                     AirPlayStatusBanner(
                         state = state,
                         onDismissError = { viewModel.clearError() },
+                        onConnectSelected = { viewModel.connectSelectedTarget() },
                         onChooseReceiver = { viewModel.openReceiverPicker() },
                     )
                 }
@@ -321,15 +322,18 @@ fun AirPlayScreen(
 
     if (state.showReceiverPicker && !state.pinPairingState.isActive) {
         AirPlayReceiverPickerSheet(
+            pairedDevices = state.pairedDevices,
+            pairedDeviceId = state.pairedDeviceId,
             receivers = state.discoveredReceivers,
             selectedTargetId = state.selectedTarget?.id,
             isConnected = state.isConnected,
             isDemoMode = state.isDemoMode,
             isScanning = state.isScanning,
             discoveryError = state.discoveryError,
+            onSelectPairedDevice = { viewModel.selectPairedDevice(it) },
             onSelectReceiver = { viewModel.selectReceiver(it) },
             onManualConnect = { host, port, name -> viewModel.selectManualReceiver(host, port, name) },
-            onRefreshDiscovery = { viewModel.startDiscovery() },
+            onRefreshDiscovery = { viewModel.refreshDiscovery() },
             onTryDemo = { viewModel.activateDemoMode() },
             onDisconnect = { viewModel.disconnect() },
             onDismiss = { viewModel.dismissReceiverPicker() },
@@ -452,6 +456,7 @@ private fun AirPlayTopBar(
 private fun AirPlayStatusBanner(
     state: AirPlayUiState,
     onDismissError: () -> Unit,
+    onConnectSelected: () -> Unit,
     onChooseReceiver: () -> Unit,
 ) {
     val conn = state.connectionState
@@ -492,6 +497,19 @@ private fun AirPlayStatusBanner(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (state.selectedTarget != null) {
+                        TextButton(
+                            onClick = onConnectSelected,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Retry",
+                                color = AtvColors.Blue,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                     if (state.errorMessage != null) {
                         TextButton(
                             onClick = onDismissError,
@@ -547,6 +565,55 @@ private fun AirPlayStatusBanner(
             }
         }
 
+        conn is AirPlayConnectionState.PinRequired -> {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(AtvColors.Surface)
+                    .border(0.75.dp, AtvColors.Amber.copy(alpha = 0.38f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(AtvColors.Amber),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "${state.selectedTarget?.name ?: "Apple TV"} requires an AirPlay code",
+                    color = AtvColors.TextPrimary,
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Enter PIN",
+                    color = AtvColors.Amber,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onConnectSelected)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+                Text(
+                    text = "Switch",
+                    color = AtvColors.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onChooseReceiver)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+            }
+        }
+
         else -> {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -566,7 +633,7 @@ private fun AirPlayStatusBanner(
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = if (state.selectedTarget != null) {
-                        "Disconnected from ${state.selectedTarget.name}"
+                        "Ready for ${state.selectedTarget.name}"
                     } else {
                         "Choose an AirPlay receiver to start casting"
                     },
@@ -577,16 +644,39 @@ private fun AirPlayStatusBanner(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Choose Receiver",
-                    color = AtvColors.Blue,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onChooseReceiver)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                )
+                if (state.selectedTarget != null) {
+                    Text(
+                        text = "Connect",
+                        color = AtvColors.Blue,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onConnectSelected)
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                    Text(
+                        text = "Switch",
+                        color = AtvColors.TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onChooseReceiver)
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                } else {
+                    Text(
+                        text = "Choose Receiver",
+                        color = AtvColors.Blue,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onChooseReceiver)
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
     }
@@ -1426,28 +1516,90 @@ private fun PhotosTabContent(
             }
         }
 
-        Button(
-            onClick = onPickPhotos,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = AtvColors.Blue,
-                contentColor = Color.White,
-            ),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.PhotoLibrary,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (photoQueue.isEmpty()) "Choose Photos" else "Choose Different Photos",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+        if (photoQueue.isNotEmpty() && nowCastingKind != AirPlayMediaKind.Photo) {
+            val targetIndex = currentPhotoIndex.coerceIn(0, photoQueue.lastIndex)
+            Button(
+                onClick = { onCastPhotoAt(targetIndex) },
+                enabled = !isCastingBusy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AtvColors.Blue,
+                    contentColor = Color.White,
+                    disabledContainerColor = AtvColors.ButtonFill,
+                    disabledContentColor = AtvColors.TextSecondary,
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+            ) {
+                if (isCastingBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Sending to TV…",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Airplay,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (photoQueue.size > 1) "Cast Slideshow to TV" else "Cast Photo to TV",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = onPickPhotos,
+                border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.14f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = AtvColors.TextPrimary,
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            ) {
+                Text(
+                    text = "Choose Different Photos",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        } else {
+            Button(
+                onClick = onPickPhotos,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AtvColors.Blue,
+                    contentColor = Color.White,
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (photoQueue.isEmpty()) "Choose Photos" else "Choose Different Photos",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
 
         if (photoQueue.isNotEmpty()) {

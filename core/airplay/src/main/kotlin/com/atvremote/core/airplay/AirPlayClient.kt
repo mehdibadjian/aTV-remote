@@ -65,11 +65,29 @@ class AirPlayClient : AirPlayController {
                 val cipher = AirPlayAuthenticator.performPairVerify(conn, credentials)
                 conn.enableEncryption(cipher)
                 encrypted = true
-            } else if (preferTransient) {
+            } else {
                 val probe = probeServerInfo(conn, sessionId)
+                val authChallengeStatus = probe.statusCode in AUTH_REQUIRED_STATUS_CODES
+                val probedServerInfo = probe.body
+                    .takeIf { probe.statusCode in 200..299 && it.isNotEmpty() }
+                    ?.let { runCatching { AirPlayPlistCodec.parseServerInfo(it) }.getOrNull() }
+
+                if (probe.statusCode !in 200..299 && !authChallengeStatus && probe.statusCode != 404) {
+                    throw AirPlayException.HttpError(
+                        probe.statusCode,
+                        "AirPlay probe failed with HTTP ${probe.statusCode} ${probe.reason}".trim(),
+                    )
+                }
+
                 if (probe.statusCode in 200..299) {
                     infoBytes = probe.body
-                } else if (probe.statusCode == 401 || probe.statusCode == 403) {
+                }
+
+                val needsHapUpgrade = authChallengeStatus || (probedServerInfo?.requiresHapEncryption == true)
+                if (needsHapUpgrade) {
+                    if (!preferTransient) {
+                        throw AirPlayException.PinRequired("AirPlay authentication required")
+                    }
                     try {
                         val cipher = AirPlayAuthenticator.performTransientPairSetup(
                             conn = conn,
@@ -83,16 +101,15 @@ class AirPlayClient : AirPlayController {
                     } catch (e: AirPlayException.AuthenticationFailed) {
                         throw AirPlayException.PinRequired(e.message ?: "AirPlay PIN required")
                     } catch (e: AirPlayException.HttpError) {
-                        if (e.statusCode == 401 || e.statusCode == 403) {
+                        if (e.statusCode in AUTH_REQUIRED_STATUS_CODES) {
                             throw AirPlayException.PinRequired("AirPlay PIN required (HTTP ${e.statusCode})")
                         }
-                        throw e
+                        if (e.statusCode == 404 && !authChallengeStatus) {
+                            // Legacy receiver that advertises features without /pair-setup; stay unencrypted.
+                        } else {
+                            throw e
+                        }
                     }
-                } else if (probe.statusCode != 404) {
-                    throw AirPlayException.HttpError(
-                        probe.statusCode,
-                        "AirPlay probe failed with HTTP ${probe.statusCode} ${probe.reason}".trim(),
-                    )
                 }
             }
 
@@ -100,7 +117,7 @@ class AirPlayClient : AirPlayController {
                 val infoResp = fetchServerInfoResponse(conn, sessionId)
                 if (infoResp.statusCode in 200..299) {
                     infoBytes = infoResp.body
-                } else if (infoResp.statusCode == 401 || infoResp.statusCode == 403) {
+                } else if (infoResp.statusCode in AUTH_REQUIRED_STATUS_CODES) {
                     throw AirPlayException.PinRequired("AirPlay authentication required")
                 } else if (infoResp.statusCode != 404) {
                     throw AirPlayException.HttpError(
@@ -303,5 +320,55 @@ class AirPlayClient : AirPlayController {
     companion object {
         private const val POLL_INTERVAL_MS = 1000L
         private val FALLBACK_PLAY_STATUS_CODES = setOf(400, 415, 500)
+        internal val AUTH_REQUIRED_STATUS_CODES = setOf(401, 403, 470)
+
+        suspend fun probeDevice(
+            host: String,
+            port: Int = 7000,
+            timeoutMs: Int = 2_000,
+        ): AirPlayProbeResult? {
+            val conn = AirPlayHttpConnection()
+            val headers = mapOf(
+                "User-Agent" to "MediaControl/1.0",
+                "X-Apple-Session-ID" to UUID.randomUUID().toString().uppercase(),
+            )
+            return try {
+                conn.connect(host = host, port = port, connectTimeoutMs = timeoutMs, readTimeoutMs = timeoutMs)
+                var resp = conn.request("GET", "/info", headers = headers)
+                if (resp.statusCode == 404) {
+                    resp = conn.request("GET", "/server-info", headers = headers)
+                }
+                when {
+                    resp.statusCode in 200..299 -> {
+                        val info = resp.body.takeIf { it.isNotEmpty() }?.let {
+                            runCatching { AirPlayPlistCodec.parseServerInfo(it) }.getOrNull()
+                        }
+                        AirPlayProbeResult(
+                            host = host,
+                            port = port,
+                            serverInfo = info,
+                            requiresAuth = false,
+                        )
+                    }
+                    resp.statusCode in AUTH_REQUIRED_STATUS_CODES -> {
+                        AirPlayProbeResult(
+                            host = host,
+                            port = port,
+                            serverInfo = null,
+                            requiresAuth = true,
+                        )
+                    }
+                    else -> null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    conn.closeAsync()
+                }
+            }
+        }
     }
 }

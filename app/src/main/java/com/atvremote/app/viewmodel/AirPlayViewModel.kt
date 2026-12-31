@@ -13,10 +13,13 @@ import com.atvremote.core.airplay.AirPlayMediaKind
 import com.atvremote.core.airplay.AirPlayPhotoTransition
 import com.atvremote.core.airplay.AirPlayPinSession
 import com.atvremote.core.airplay.AirPlayPlaybackInfo
+import com.atvremote.core.airplay.AirPlayProbeResult
 import com.atvremote.core.airplay.AirPlayTarget
 import com.atvremote.core.airplay.LocalMediaHttpServer
+import com.atvremote.core.discovery.model.DiscoveredAppleTv
 import com.atvremote.core.discovery.model.PairedAppleTv
 import com.atvremote.core.discovery.nsd.AirPlayDiscovery
+import com.atvremote.core.discovery.nsd.AppleTvDiscovery
 import com.atvremote.core.discovery.nsd.DiscoveredAirPlayDevice
 import com.atvremote.core.discovery.storage.PairedDeviceStore
 import kotlinx.coroutines.CancellationException
@@ -24,6 +27,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,6 +83,7 @@ val DEFAULT_SAMPLE_STREAMS: List<AirPlaySampleStream> = listOf(
 data class AirPlayUiState(
     val selectedTarget: AirPlayTarget? = null,
     val pairedDeviceId: String? = null,
+    val pairedDevices: List<PairedAppleTv> = emptyList(),
     val discoveredReceivers: List<DiscoveredAirPlayDevice> = emptyList(),
     val isScanning: Boolean = false,
     val discoveryError: String? = null,
@@ -111,6 +118,8 @@ class AirPlayViewModel(
     private val controllerFactory: () -> AirPlayController = { AirPlayClient() },
     private val demoControllerFactory: () -> AirPlayController = { DemoAirPlayController() },
     private val mediaServerFactory: () -> LocalMediaHttpServer = { LocalMediaHttpServer() },
+    private val companionDiscovery: AppleTvDiscovery? = null,
+    private val airPlayProber: suspend (host: String, port: Int) -> AirPlayProbeResult? = { _, _ -> null },
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AirPlayUiState())
@@ -121,8 +130,13 @@ class AirPlayViewModel(
     private var connectJob: Job? = null
     private var castJob: Job? = null
     private var discoveryJob: Job? = null
+    private var companionDiscoveryJob: Job? = null
+    private var probeJob: Job? = null
     private var pinPairingJob: Job? = null
     private var activePinSession: AirPlayPinSession? = null
+
+    private var mdnsReceivers: List<DiscoveredAirPlayDevice> = emptyList()
+    private val probedReceiversByHost = LinkedHashMap<String, DiscoveredAirPlayDevice>()
 
     @Volatile
     private var mediaServer: LocalMediaHttpServer? = null
@@ -145,34 +159,46 @@ class AirPlayViewModel(
     init {
         viewModelScope.launch {
             pairedDeviceStore.pairedDevices.collect { devices ->
-                val state = _uiState.value
-                if (state.isDemoMode) return@collect
+                _uiState.update { state ->
+                    if (state.isDemoMode) {
+                        return@update state.copy(pairedDevices = devices)
+                    }
 
-                val currentTarget = state.selectedTarget
-                val currentPairedId = state.pairedDeviceId
-                if (currentPairedId != null) {
-                    val stillExists = devices.find { it.id == currentPairedId }
-                    if (stillExists == null) {
-                        _uiState.update { it.copy(pairedDeviceId = null) }
-                    } else if (
-                        currentTarget != null &&
-                        currentTarget.host != stillExists.host &&
-                        !state.isConnected
-                    ) {
-                        _uiState.update {
-                            it.copy(
-                                selectedTarget = currentTarget.copy(
-                                    host = stillExists.host,
-                                    port = stillExists.airplayPort ?: currentTarget.port,
-                                )
+                    val currentTarget = state.selectedTarget
+                    val currentPairedId = state.pairedDeviceId
+                    var nextPairedId = currentPairedId
+                    var nextTarget = currentTarget
+
+                    if (currentPairedId != null) {
+                        val stillExists = devices.find { it.id == currentPairedId }
+                        if (stillExists == null) {
+                            nextPairedId = null
+                        } else if (
+                            currentTarget != null &&
+                            currentTarget.host != stillExists.host &&
+                            !state.isConnected
+                        ) {
+                            nextTarget = currentTarget.copy(
+                                host = stillExists.host,
+                                port = stillExists.airplayPort ?: currentTarget.port,
                             )
                         }
+                    } else if (currentTarget != null) {
+                        val matched = findMatchingPairedDevice(currentTarget, null, devices)
+                        if (matched != null) {
+                            nextPairedId = matched.id
+                        }
                     }
-                } else if (currentTarget != null) {
-                    val matched = findMatchingPairedDevice(currentTarget, null, devices)
-                    if (matched != null) {
-                        _uiState.update { it.copy(pairedDeviceId = matched.id) }
-                    }
+
+                    state.copy(
+                        pairedDevices = devices,
+                        pairedDeviceId = nextPairedId,
+                        selectedTarget = nextTarget,
+                    )
+                }
+
+                if (discoveryJob?.isActive == true && devices.isNotEmpty()) {
+                    launchPairedProbes(devices)
                 }
             }
         }
@@ -235,52 +261,30 @@ class AirPlayViewModel(
                 isDemoMode = false,
             )
         }
+
+        if (pendingCastAction != null) {
+            connectToTarget(target, device, userInitiated = true)
+        } else if (!sameTarget || _uiState.value.connectionState is AirPlayConnectionState.Disconnected) {
+            connectToTarget(target, device, userInitiated = false)
+        }
     }
 
-    fun startDiscovery() {
+    fun startDiscovery(forceRestart: Boolean = false) {
+        if (!forceRestart && discoveryJob?.isActive == true) {
+            return
+        }
+
         discoveryJob?.cancel()
+        companionDiscoveryJob?.cancel()
+        probeJob?.cancel()
+
         _uiState.update { it.copy(isScanning = true, discoveryError = null) }
+
         discoveryJob = viewModelScope.launch {
             try {
                 airPlayDiscovery.discoverAirPlayDevices(includeNonAppleTv = true).collect { devices ->
-                    _uiState.update { state ->
-                        val currentTarget = state.selectedTarget
-                        val matchedDiscovered = if (!state.isDemoMode && currentTarget != null) {
-                            devices.find { discovered ->
-                                targetsMatch(currentTarget, discovered)
-                            }
-                        } else {
-                            null
-                        }
-                        val updatedTarget = if (matchedDiscovered != null && currentTarget != null) {
-                            currentTarget.copy(
-                                name = matchedDiscovered.name,
-                                host = matchedDiscovered.host,
-                                port = matchedDiscovered.port,
-                                model = matchedDiscovered.model ?: currentTarget.model,
-                                supportsTransientPairing = matchedDiscovered.supportsTransientPairing,
-                                supportsNormalPairing = matchedDiscovered.supportsNormalPairing,
-                                pinRequired = matchedDiscovered.pinRequired,
-                                passwordRequired = matchedDiscovered.passwordRequired,
-                            )
-                        } else {
-                            currentTarget
-                        }
-                        val pairedId = state.pairedDeviceId
-                            ?: updatedTarget?.let {
-                                findMatchingPairedDevice(
-                                    target = it,
-                                    deviceIdRaw = matchedDiscovered?.deviceId,
-                                    pairedList = pairedDeviceStore.pairedDevices.value,
-                                )?.id
-                            }
-                        state.copy(
-                            discoveredReceivers = devices,
-                            discoveryError = null,
-                            selectedTarget = updatedTarget,
-                            pairedDeviceId = pairedId,
-                        )
-                    }
+                    mdnsReceivers = devices
+                    publishMergedReceivers(clearDiscoveryError = true)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -294,22 +298,68 @@ class AirPlayViewModel(
                 }
             }
         }
+
+        val pairedSnapshot = pairedDeviceStore.pairedDevices.value
+        if (pairedSnapshot.isNotEmpty()) {
+            launchPairedProbes(pairedSnapshot)
+        }
+
+        if (companionDiscovery != null) {
+            companionDiscoveryJob = viewModelScope.launch {
+                try {
+                    companionDiscovery.discoverDevices(includeNonAppleTv = false).collect { companionDevices ->
+                        val candidates = companionDevices.filter { atv ->
+                            val hostLower = atv.host.lowercase(Locale.ROOT)
+                            val knownInMdns = mdnsReceivers.any { it.host.equals(atv.host, ignoreCase = true) }
+                            val knownInProbes = probedReceiversByHost.containsKey(hostLower)
+                            !knownInMdns && !knownInProbes
+                        }
+                        if (candidates.isEmpty()) return@collect
+                        val probed = coroutineScope {
+                            candidates.map { atv ->
+                                async {
+                                    val result = airPlayProber(atv.host, DEFAULT_AIRPLAY_PORT)
+                                    result?.let { probeResultToDiscovered(atv, it) }
+                                }
+                            }.awaitAll().filterNotNull()
+                        }
+                        if (probed.isNotEmpty()) {
+                            probed.forEach { device ->
+                                probedReceiversByHost[device.host.lowercase(Locale.ROOT)] = device
+                            }
+                            publishMergedReceivers(clearDiscoveryError = false)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Best-effort Companion fallback discovery; never overwrite primary AirPlay errors.
+                }
+            }
+        }
+    }
+
+    fun refreshDiscovery() {
+        startDiscovery(forceRestart = true)
     }
 
     fun stopDiscovery() {
         discoveryJob?.cancel()
         discoveryJob = null
+        companionDiscoveryJob?.cancel()
+        companionDiscoveryJob = null
+        probeJob?.cancel()
+        probeJob = null
         _uiState.update { it.copy(isScanning = false) }
     }
 
     fun openReceiverPicker() {
         _uiState.update { it.copy(showReceiverPicker = true) }
-        startDiscovery()
+        startDiscovery(forceRestart = false)
     }
 
     fun dismissReceiverPicker() {
         _uiState.update { it.copy(showReceiverPicker = false) }
-        stopDiscovery()
         val state = _uiState.value
         if (!state.isConnected &&
             state.connectionState !is AirPlayConnectionState.Connecting &&
@@ -320,6 +370,37 @@ class AirPlayViewModel(
     }
 
     // ---- Receiver Selection & Connection ----
+
+    fun selectPairedDevice(device: PairedAppleTv) {
+        val target = buildTargetForPairedDevice(device, _uiState.value.discoveredReceivers)
+        _uiState.update {
+            it.copy(
+                selectedTarget = target,
+                pairedDeviceId = device.id,
+                isDemoMode = false,
+                errorMessage = null,
+                showReceiverPicker = false,
+            )
+        }
+        connectToTarget(target, device, userInitiated = true)
+    }
+
+    fun connectSelectedTarget() {
+        val state = _uiState.value
+        if (state.isDemoMode) {
+            activateDemoMode()
+            return
+        }
+        val target = state.selectedTarget
+        if (target == null) {
+            openReceiverPicker()
+            return
+        }
+        val paired = state.pairedDeviceId?.let { id ->
+            pairedDeviceStore.pairedDevices.value.find { it.id == id }
+        } ?: findMatchingPairedDevice(target, null, pairedDeviceStore.pairedDevices.value)
+        connectToTarget(target, paired, userInitiated = true)
+    }
 
     fun selectReceiver(device: DiscoveredAirPlayDevice) {
         val target = device.toAirPlayTarget()
@@ -337,8 +418,7 @@ class AirPlayViewModel(
                 showReceiverPicker = false,
             )
         }
-        stopDiscovery()
-        connectToTarget(target, matchedPaired)
+        connectToTarget(target, matchedPaired, userInitiated = true)
     }
 
     fun selectManualReceiver(host: String, port: Int, name: String? = null) {
@@ -502,6 +582,7 @@ class AirPlayViewModel(
     private fun connectToTarget(
         target: AirPlayTarget,
         matchedPaired: PairedAppleTv?,
+        userInitiated: Boolean = true,
     ) {
         connectJob?.cancel()
         castJob?.cancel()
@@ -539,7 +620,7 @@ class AirPlayViewModel(
             }
 
             val savedCredentials = matchedPaired?.airplayCredentials
-            val preferTransient = savedCredentials == null && target.supportsTransientPairing && !target.pinRequired
+            val preferTransient = savedCredentials == null
 
             try {
                 val serverInfo = newController.connect(
@@ -566,20 +647,42 @@ class AirPlayViewModel(
                 throw e
             } catch (e: AirPlayException.PinRequired) {
                 if (activeController === newController) {
-                    beginAirPlayPinPairing(
-                        target = target,
-                        pairedId = matchedPaired?.id ?: _uiState.value.pairedDeviceId,
-                        controller = newController,
-                    )
-                }
-            } catch (e: AirPlayException.AuthenticationFailed) {
-                if (activeController === newController) {
-                    if (savedCredentials != null) {
+                    if (userInitiated || pendingCastAction != null) {
                         beginAirPlayPinPairing(
                             target = target,
                             pairedId = matchedPaired?.id ?: _uiState.value.pairedDeviceId,
                             controller = newController,
                         )
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isCastingBusy = false,
+                                connectionState = AirPlayConnectionState.PinRequired(target.host, target.port),
+                                pinPairingState = PairingUiState(),
+                            )
+                        }
+                    }
+                }
+            } catch (e: AirPlayException.AuthenticationFailed) {
+                if (activeController === newController) {
+                    if (savedCredentials != null && (userInitiated || pendingCastAction != null)) {
+                        beginAirPlayPinPairing(
+                            target = target,
+                            pairedId = matchedPaired?.id ?: _uiState.value.pairedDeviceId,
+                            controller = newController,
+                        )
+                    } else if (!userInitiated && pendingCastAction == null) {
+                        _uiState.update {
+                            it.copy(
+                                isCastingBusy = false,
+                                connectionState = if (savedCredentials != null) {
+                                    AirPlayConnectionState.PinRequired(target.host, target.port)
+                                } else {
+                                    AirPlayConnectionState.Disconnected
+                                },
+                                pinPairingState = PairingUiState(),
+                            )
+                        }
                     } else {
                         pendingCastAction = null
                         val msg = e.message ?: "AirPlay authentication failed"
@@ -595,14 +698,24 @@ class AirPlayViewModel(
             } catch (e: Throwable) {
                 if (e is VirtualMachineError) throw e
                 if (activeController === newController) {
-                    pendingCastAction = null
-                    val msg = e.message ?: "Could not connect to ${target.name}"
-                    _uiState.update {
-                        it.copy(
-                            isCastingBusy = false,
-                            connectionState = AirPlayConnectionState.Error(msg),
-                            errorMessage = msg,
-                        )
+                    if (!userInitiated && pendingCastAction == null) {
+                        _uiState.update {
+                            it.copy(
+                                isCastingBusy = false,
+                                connectionState = AirPlayConnectionState.Disconnected,
+                                errorMessage = null,
+                            )
+                        }
+                    } else {
+                        pendingCastAction = null
+                        val msg = e.message ?: "Could not connect to ${target.name}"
+                        _uiState.update {
+                            it.copy(
+                                isCastingBusy = false,
+                                connectionState = AirPlayConnectionState.Error(msg),
+                                errorMessage = msg,
+                            )
+                        }
                     }
                 }
             }
@@ -1301,6 +1414,7 @@ class AirPlayViewModel(
     private suspend fun executeCastSuspended(
         controller: AirPlayController,
         action: PendingCastAction,
+        allowReconnect: Boolean = true,
     ) {
         _uiState.update { it.copy(isCastingBusy = true, errorMessage = null) }
         try {
@@ -1334,11 +1448,70 @@ class AirPlayViewModel(
             }
         } catch (e: AirPlayException.HttpError) {
             if (activeController === controller) {
-                if (e.statusCode == 401 || e.statusCode == 403) {
+                if (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 470) {
                     pendingCastAction = action
                     val target = _uiState.value.selectedTarget
                     if (target != null) {
                         beginAirPlayPinPairing(target, _uiState.value.pairedDeviceId, controller)
+                        return
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        isCastingBusy = false,
+                        errorMessage = e.message ?: "Failed to cast ${action.title}",
+                    )
+                }
+            }
+        } catch (e: AirPlayException.ConnectionFailed) {
+            if (activeController === controller) {
+                val state = _uiState.value
+                val target = state.selectedTarget
+                if (allowReconnect && !state.isDemoMode && target != null) {
+                    val paired = state.pairedDeviceId?.let { id ->
+                        pairedDeviceStore.pairedDevices.value.find { it.id == id }
+                    } ?: findMatchingPairedDevice(target, null, pairedDeviceStore.pairedDevices.value)
+                    val savedCredentials = paired?.airplayCredentials
+                    try {
+                        val serverInfo = controller.connect(
+                            host = target.host,
+                            port = target.port,
+                            credentials = savedCredentials,
+                            preferTransient = savedCredentials == null,
+                        )
+                        if (activeController === controller) {
+                            _uiState.update { s ->
+                                val nextConn = if (s.connectionState is AirPlayConnectionState.Connected) {
+                                    s.connectionState
+                                } else {
+                                    AirPlayConnectionState.Connected(
+                                        serverInfo = serverInfo,
+                                        encrypted = savedCredentials != null,
+                                    )
+                                }
+                                s.copy(connectionState = nextConn)
+                            }
+                            executeCastSuspended(controller, action, allowReconnect = false)
+                            return
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: AirPlayException.PinRequired) {
+                        if (activeController === controller) {
+                            pendingCastAction = action
+                            beginAirPlayPinPairing(target, paired?.id ?: _uiState.value.pairedDeviceId, controller)
+                            return
+                        }
+                    } catch (re: Throwable) {
+                        if (re is VirtualMachineError) throw re
+                        if (activeController === controller) {
+                            _uiState.update {
+                                it.copy(
+                                    isCastingBusy = false,
+                                    errorMessage = re.message ?: "Failed to cast ${action.title}",
+                                )
+                            }
+                        }
                         return
                     }
                 }
@@ -1361,6 +1534,162 @@ class AirPlayViewModel(
             }
         }
     }
+
+    private fun launchPairedProbes(devices: List<PairedAppleTv>) {
+        probeJob?.cancel()
+        probeJob = viewModelScope.launch {
+            val probed = coroutineScope {
+                devices.map { paired ->
+                    async {
+                        val port = paired.airplayPort ?: DEFAULT_AIRPLAY_PORT
+                        val result = try {
+                            airPlayProber(paired.host, port)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        result?.let { probeResultToDiscovered(paired, it) }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            if (probed.isNotEmpty()) {
+                probed.forEach { device ->
+                    probedReceiversByHost[device.host.lowercase(Locale.ROOT)] = device
+                }
+                publishMergedReceivers(clearDiscoveryError = false)
+            }
+        }
+    }
+
+    private fun publishMergedReceivers(clearDiscoveryError: Boolean) {
+        val merged = mergeReceivers(mdnsReceivers, probedReceiversByHost.values.toList())
+        _uiState.update { state ->
+            val currentTarget = state.selectedTarget
+            val matchedDiscovered = if (!state.isDemoMode && currentTarget != null) {
+                merged.find { discovered ->
+                    targetsMatch(currentTarget, discovered)
+                }
+            } else {
+                null
+            }
+            val updatedTarget = if (matchedDiscovered != null && currentTarget != null) {
+                currentTarget.copy(
+                    name = matchedDiscovered.name,
+                    host = matchedDiscovered.host,
+                    port = matchedDiscovered.port,
+                    model = matchedDiscovered.model ?: currentTarget.model,
+                    supportsTransientPairing = matchedDiscovered.supportsTransientPairing,
+                    supportsNormalPairing = matchedDiscovered.supportsNormalPairing,
+                    pinRequired = matchedDiscovered.pinRequired,
+                    passwordRequired = matchedDiscovered.passwordRequired,
+                )
+            } else {
+                currentTarget
+            }
+            val pairedId = state.pairedDeviceId
+                ?: updatedTarget?.let {
+                    findMatchingPairedDevice(
+                        target = it,
+                        deviceIdRaw = matchedDiscovered?.deviceId,
+                        pairedList = pairedDeviceStore.pairedDevices.value,
+                    )?.id
+                }
+            state.copy(
+                discoveredReceivers = merged,
+                discoveryError = if (clearDiscoveryError) null else state.discoveryError,
+                selectedTarget = updatedTarget,
+                pairedDeviceId = pairedId,
+            )
+        }
+    }
+
+    private fun mergeReceivers(
+        mdnsList: List<DiscoveredAirPlayDevice>,
+        probedList: List<DiscoveredAirPlayDevice>,
+    ): List<DiscoveredAirPlayDevice> {
+        if (probedList.isEmpty()) return mdnsList
+        val result = ArrayList<DiscoveredAirPlayDevice>(mdnsList.size + probedList.size)
+        result.addAll(mdnsList)
+        for (probed in probedList) {
+            val probedNormId = normalizeDeviceId(probed.deviceId) ?: normalizeDeviceId(probed.id)
+            val alreadyPresent = result.any { existing ->
+                val existingNormId = normalizeDeviceId(existing.deviceId) ?: normalizeDeviceId(existing.id)
+                existing.id == probed.id ||
+                    (probedNormId != null && existingNormId == probedNormId) ||
+                    existing.host.equals(probed.host, ignoreCase = true)
+            }
+            if (!alreadyPresent) {
+                result.add(probed)
+            }
+        }
+        return result.sortedWith(
+            compareByDescending<DiscoveredAirPlayDevice> { it.isAppleTvModel }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                .thenBy { it.id },
+        )
+    }
+
+    private fun probeResultToDiscovered(
+        paired: PairedAppleTv,
+        result: AirPlayProbeResult,
+    ): DiscoveredAirPlayDevice {
+        val info = result.serverInfo
+        val model = info?.model ?: paired.model
+        val isAppleTv = model?.startsWith("AppleTV", ignoreCase = true) ?: true
+        val features = info?.features ?: 0L
+        return DiscoveredAirPlayDevice(
+            id = paired.id,
+            name = paired.name,
+            host = result.host,
+            port = result.port,
+            model = model,
+            deviceId = info?.deviceId ?: paired.credentials.atvId,
+            sourceVersion = info?.sourceVersion,
+            features = features,
+            flags = info?.statusFlags ?: 0L,
+            isAppleTvModel = isAppleTv,
+            supportsVideo = isAppleTv || hasFeatureBit(features, 0) || hasFeatureBit(features, 49),
+            supportsPhoto = isAppleTv || hasFeatureBit(features, 1),
+            supportsAudio = isAppleTv || hasFeatureBit(features, 9),
+            supportsTransientPairing = info?.supportsTransientPairing ?: true,
+            supportsNormalPairing = true,
+            pinRequired = result.requiresAuth || (info?.pinRequired == true),
+            passwordRequired = info?.passwordRequired == true,
+        )
+    }
+
+    private fun probeResultToDiscovered(
+        atv: DiscoveredAppleTv,
+        result: AirPlayProbeResult,
+    ): DiscoveredAirPlayDevice {
+        val info = result.serverInfo
+        val model = info?.model ?: atv.model
+        val isAppleTv = atv.isAppleTvModel || (model?.startsWith("AppleTV", ignoreCase = true) ?: true)
+        val features = info?.features ?: 0L
+        return DiscoveredAirPlayDevice(
+            id = atv.id,
+            name = atv.name,
+            host = result.host,
+            port = result.port,
+            model = model,
+            deviceId = info?.deviceId ?: atv.macAddress,
+            sourceVersion = info?.sourceVersion,
+            features = features,
+            flags = info?.statusFlags ?: 0L,
+            isAppleTvModel = isAppleTv,
+            supportsVideo = isAppleTv || hasFeatureBit(features, 0) || hasFeatureBit(features, 49),
+            supportsPhoto = isAppleTv || hasFeatureBit(features, 1),
+            supportsAudio = isAppleTv || hasFeatureBit(features, 9),
+            supportsTransientPairing = info?.supportsTransientPairing ?: true,
+            supportsNormalPairing = true,
+            pinRequired = result.requiresAuth || (info?.pinRequired == true),
+            passwordRequired = info?.passwordRequired == true,
+        )
+    }
+
+    private fun hasFeatureBit(mask: Long, bit: Int): Boolean =
+        ((mask ushr bit) and 1L) == 1L
 
     private fun attachController(controller: AirPlayController) {
         activeController = controller
@@ -1550,6 +1879,8 @@ class AirPlayViewModel(
         connectJob?.cancel()
         castJob?.cancel()
         discoveryJob?.cancel()
+        companionDiscoveryJob?.cancel()
+        probeJob?.cancel()
         pinPairingJob?.cancel()
         val session = activePinSession
         activePinSession = null

@@ -97,6 +97,7 @@ object AirPlayPlistCodec {
             ?: dict.stringValue("protovers")
             ?: dict.stringValue("pi")
         val features = parseFeatures(dict["features"])
+        val statusFlags = parseFeatures(dict["statusFlags"] ?: dict["flags"])
 
         return AirPlayServerInfo(
             deviceId = deviceId,
@@ -105,6 +106,7 @@ object AirPlayPlistCodec {
             sourceVersion = sourceVersion,
             protocolVersion = protocolVersion,
             features = features,
+            statusFlags = statusFlags,
         )
     }
 

@@ -37,6 +37,8 @@ class FakeAirPlayServer(
         Open,
         TransientHap,
         PersistentPinHap,
+        TvOsTransientHap,
+        TvOsPinRequiredHap,
     }
 
     data class RecordedRequest(
@@ -151,12 +153,13 @@ class FakeAirPlayServer(
                             0x01 -> {
                                 val flags = tlv[TlvTag.Flags]
                                 val isTransient = flags != null && flags.isNotEmpty() && (flags[0].toInt() and 0x10) != 0
-                                if (isTransient && mode == Mode.PersistentPinHap) {
+                                if (isTransient && (mode == Mode.PersistentPinHap || mode == Mode.TvOsPinRequiredHap)) {
                                     val err = Tlv8Codec.encodeTags(
                                         TlvTag.State to byteArrayOf(0x02),
                                         TlvTag.Error to byteArrayOf(HapErrorCode.Authentication.code.toByte()),
                                     )
-                                    403 to (mapOf("Content-Type" to "application/x-apple-binary-tlv8") to err)
+                                    val status = if (mode == Mode.TvOsPinRequiredHap) 470 else 403
+                                    status to (mapOf("Content-Type" to "application/x-apple-binary-tlv8") to err)
                                 } else {
                                     srpIsTransient = isTransient
                                     val activePin = if (isTransient) transientPin else pin
@@ -321,21 +324,28 @@ class FakeAirPlayServer(
                     }
 
                     "/info" -> {
-                        if (!authenticated) {
+                        val isTvOsMode = mode == Mode.TvOsTransientHap || mode == Mode.TvOsPinRequiredHap
+                        if (!authenticated && !isTvOsMode) {
                             403 to (emptyMap<String, String>() to ByteArray(0))
                         } else {
-                            val bplist = RtiKeyboardCodec.encodeBplist(
-                                PlistValue.Dict(
-                                    linkedMapOf(
-                                        "deviceid" to PlistValue.Str(atvId),
-                                        "model" to PlistValue.Str(model),
-                                        "name" to PlistValue.Str(serverName),
-                                        "sourceVersion" to PlistValue.Str("690.10.2"),
-                                        "pi" to PlistValue.Str("1.1"),
-                                        "features" to PlistValue.IntVal(0x1E5A7FFFF7L),
-                                    )
-                                )
+                            val features = if (isTvOsMode) 0x3C155FDE5A7FDFD5L else 0x1E5A7FFFF7L
+                            val statusFlags = when (mode) {
+                                Mode.TvOsTransientHap -> 0x4L
+                                Mode.TvOsPinRequiredHap -> 0x18644L
+                                else -> 0L
+                            }
+                            val dict = linkedMapOf<String, PlistValue>(
+                                "deviceid" to PlistValue.Str(atvId),
+                                "model" to PlistValue.Str(model),
+                                "name" to PlistValue.Str(serverName),
+                                "sourceVersion" to PlistValue.Str("690.10.2"),
+                                "pi" to PlistValue.Str("1.1"),
+                                "features" to PlistValue.IntVal(features),
                             )
+                            if (statusFlags != 0L) {
+                                dict["statusFlags"] = PlistValue.IntVal(statusFlags)
+                            }
+                            val bplist = RtiKeyboardCodec.encodeBplist(PlistValue.Dict(dict))
                             200 to (mapOf("Content-Type" to "application/x-apple-binary-plist") to bplist)
                         }
                     }
@@ -494,6 +504,7 @@ class FakeAirPlayServer(
             403 -> "Forbidden"
             404 -> "Not Found"
             415 -> "Unsupported Media Type"
+            470 -> "Connection Authorization Required"
             else -> "Error"
         }
         val sb = StringBuilder()

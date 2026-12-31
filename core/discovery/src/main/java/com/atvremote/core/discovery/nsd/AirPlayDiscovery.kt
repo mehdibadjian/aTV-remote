@@ -239,8 +239,6 @@ class AndroidNsdAirPlayDiscovery(
             }
         }
 
-        trySend(emptyList())
-
         var discoveryStarted = false
         try {
             nsdManager.discoverServices(
@@ -292,7 +290,7 @@ class AndroidNsdAirPlayDiscovery(
                 is ResolveResult.Success -> return result.info
                 is ResolveResult.Failed -> {
                     if (result.errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && attempt + 1 < MAX_RESOLVE_ATTEMPTS) {
-                        delay(RETRY_DELAY_MS)
+                        delay(RETRY_DELAY_MS * (attempt + 1))
                     } else {
                         return null
                     }
@@ -397,8 +395,8 @@ class AndroidNsdAirPlayDiscovery(
         private const val TAG = "AndroidNsdAirPlay"
         private const val RESOLVE_QUEUE_CAPACITY = 64
         private const val RESOLVE_TIMEOUT_MS = 10_000L
-        private const val MAX_RESOLVE_ATTEMPTS = 2
-        private const val RETRY_DELAY_MS = 200L
+        private const val MAX_RESOLVE_ATTEMPTS = 5
+        private const val RETRY_DELAY_MS = 250L
     }
 }
 

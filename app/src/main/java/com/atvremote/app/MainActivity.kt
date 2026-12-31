@@ -22,6 +22,7 @@ import com.atvremote.app.ui.theme.AtvRemoteTheme
 import com.atvremote.app.viewmodel.AirPlayViewModel
 import com.atvremote.app.viewmodel.FindRemoteViewModel
 import com.atvremote.app.viewmodel.RemoteViewModel
+import com.atvremote.core.airplay.AirPlayClient
 
 /**
  * Single-activity host for the dark OLED Apple TV Remote, AirPlay casting, and Find Remote radar experience.
@@ -71,6 +72,8 @@ class MainActivity : ComponentActivity() {
                     localMediaBridge = app.localMediaBridge,
                     lanAddressResolver = app.lanAddressResolver,
                     controllerFactory = app.airPlayControllerFactory,
+                    companionDiscovery = app.discovery,
+                    airPlayProber = { host, port -> AirPlayClient.probeDevice(host, port) },
                 ) as T
             }
         }

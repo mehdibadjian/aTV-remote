@@ -35,6 +35,32 @@ data class AirPlayServerInfo(
     val sourceVersion: String? = null,
     val protocolVersion: String? = null,
     val features: Long = 0L,
+    val statusFlags: Long = 0L,
+) {
+    val requiresHapEncryption: Boolean
+        get() = hasBit(features, 38) ||
+            hasBit(features, 43) ||
+            hasBit(features, 46) ||
+            hasBit(features, 48)
+
+    val supportsTransientPairing: Boolean
+        get() = hasBit(features, 48) || hasBit(features, 43)
+
+    val pinRequired: Boolean
+        get() = hasBit(statusFlags, 3) || hasBit(statusFlags, 9)
+
+    val passwordRequired: Boolean
+        get() = hasBit(statusFlags, 7)
+
+    private fun hasBit(mask: Long, bit: Int): Boolean =
+        ((mask ushr bit) and 1L) == 1L
+}
+
+data class AirPlayProbeResult(
+    val host: String,
+    val port: Int,
+    val serverInfo: AirPlayServerInfo?,
+    val requiresAuth: Boolean,
 )
 
 data class AirPlayPlaybackInfo(

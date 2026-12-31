@@ -200,4 +200,98 @@ class AirPlayEndToEndTest {
             }
         }
     }
+
+    @Test
+    fun `tvOS receiver returning 200 on plaintext info automatically upgrades to transient HAP encryption for photo and video casting`() = runBlocking {
+        FakeAirPlayServer(mode = FakeAirPlayServer.Mode.TvOsTransientHap).use { server ->
+            val client = AirPlayClient()
+            try {
+                val info = client.connect(
+                    host = "127.0.0.1",
+                    port = server.port,
+                    preferTransient = true,
+                    clientName = "TestPhone",
+                )
+                assertNotNull(info)
+                assertTrue(info.requiresHapEncryption)
+                assertEquals(0x4L, info.statusFlags)
+
+                val state = assertIs<AirPlayConnectionState.Connected>(client.connectionState.value)
+                assertTrue(state.encrypted)
+
+                val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 9, 8, 7)
+                client.castPhoto(jpeg, assetKey = "tvos-photo-1", transition = AirPlayPhotoTransition.Dissolve)
+                assertContentEquals(jpeg, server.lastPhotoBytes)
+                assertEquals("tvos-photo-1", server.lastPhotoAssetKey)
+
+                client.playUrl("https://example.com/tvos.m3u8", startPositionFraction = 0.0)
+                assertEquals("https://example.com/tvos.m3u8", server.lastPlayedUrl)
+
+                val photoReq = server.recordedRequests.first { it.path == "/photo" }
+                val playReq = server.recordedRequests.first { it.path == "/play" }
+                assertTrue(photoReq.encrypted)
+                assertTrue(playReq.encrypted)
+            } finally {
+                client.disconnect()
+            }
+        }
+    }
+
+    @Test
+    fun `tvOS receiver returning 200 on plaintext info and 470 on transient pair-setup throws PinRequired then pairs and casts photo`() = runBlocking {
+        FakeAirPlayServer(mode = FakeAirPlayServer.Mode.TvOsPinRequiredHap, pin = "5678").use { server ->
+            val client = AirPlayClient()
+            try {
+                assertFailsWith<AirPlayException.PinRequired> {
+                    client.connect(host = "127.0.0.1", port = server.port, preferTransient = true)
+                }
+                assertIs<AirPlayConnectionState.PinRequired>(client.connectionState.value)
+
+                val pinSession = client.beginPinPairing("127.0.0.1", server.port, clientName = "Pixel 9")
+                val credentials = pinSession.submitPin("5678")
+
+                val info = client.connect(
+                    host = "127.0.0.1",
+                    port = server.port,
+                    credentials = credentials,
+                )
+                assertNotNull(info)
+                assertTrue(info.pinRequired)
+                val connected = assertIs<AirPlayConnectionState.Connected>(client.connectionState.value)
+                assertTrue(connected.encrypted)
+
+                val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+                client.castPhoto(jpeg, assetKey = "tvos-pin-photo", transition = AirPlayPhotoTransition.None)
+                assertContentEquals(jpeg, server.lastPhotoBytes)
+                assertTrue(server.recordedRequests.first { it.path == "/photo" }.encrypted)
+            } finally {
+                client.disconnect()
+            }
+        }
+    }
+
+    @Test
+    fun `probeDevice detects live AirPlay receiver on loopback port and returns null on closed port`() = runBlocking {
+        val closedPort: Int
+        FakeAirPlayServer(mode = FakeAirPlayServer.Mode.TvOsTransientHap).use { server ->
+            closedPort = server.port
+            val liveProbe = AirPlayClient.probeDevice(host = "127.0.0.1", port = server.port)
+            assertNotNull(liveProbe)
+            assertEquals("127.0.0.1", liveProbe.host)
+            assertEquals(server.port, liveProbe.port)
+            assertFalse(liveProbe.requiresAuth)
+            assertNotNull(liveProbe.serverInfo)
+            assertEquals(server.serverName, liveProbe.serverInfo?.name)
+            assertTrue(liveProbe.serverInfo?.requiresHapEncryption == true)
+        }
+
+        FakeAirPlayServer(mode = FakeAirPlayServer.Mode.TransientHap).use { authServer ->
+            val authProbe = AirPlayClient.probeDevice(host = "127.0.0.1", port = authServer.port)
+            assertNotNull(authProbe)
+            assertTrue(authProbe.requiresAuth)
+        }
+
+        val closedProbe = AirPlayClient.probeDevice(host = "127.0.0.1", port = closedPort, timeoutMs = 500)
+        assertEquals(null, closedProbe)
+    }
 }

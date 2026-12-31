@@ -118,6 +118,7 @@ class AirPlayPlistCodecTest {
                     "sourceVersion" to PlistValue.Str("690.10.2"),
                     "pi" to PlistValue.Str("1.1"),
                     "features" to PlistValue.IntVal(0x1E5A7FFFF7L),
+                    "statusFlags" to PlistValue.IntVal(0x18644L),
                 )
             )
         )
@@ -128,6 +129,29 @@ class AirPlayPlistCodecTest {
         assertEquals("690.10.2", info.sourceVersion)
         assertEquals("1.1", info.protocolVersion)
         assertEquals(0x1E5A7FFFF7L, info.features)
+        assertEquals(0x18644L, info.statusFlags)
+        assertFalse(info.requiresHapEncryption)
+        assertFalse(info.supportsTransientPairing)
+        assertTrue(info.pinRequired)
+        assertFalse(info.passwordRequired)
+
+        val tvOsBplist = RtiKeyboardCodec.encodeBplist(
+            PlistValue.Dict(
+                linkedMapOf(
+                    "deviceid" to PlistValue.Str("AA:BB:CC:DD:EE:FF"),
+                    "model" to PlistValue.Str("AppleTV14,1"),
+                    "features" to PlistValue.IntVal(0x3C155FDE5A7FDFD5L),
+                    "flags" to PlistValue.IntVal(0x84L),
+                )
+            )
+        )
+        val tvOsInfo = AirPlayPlistCodec.parseServerInfo(tvOsBplist)
+        assertEquals(0x3C155FDE5A7FDFD5L, tvOsInfo.features)
+        assertEquals(0x84L, tvOsInfo.statusFlags)
+        assertTrue(tvOsInfo.requiresHapEncryption)
+        assertTrue(tvOsInfo.supportsTransientPairing)
+        assertFalse(tvOsInfo.pinRequired)
+        assertTrue(tvOsInfo.passwordRequired)
 
         val serverInfoXml = """
             <?xml version="1.0" encoding="UTF-8"?>
@@ -148,5 +172,6 @@ class AirPlayPlistCodecTest {
         assertEquals("366.0", legacyInfo.sourceVersion)
         assertEquals("1.0", legacyInfo.protocolVersion)
         assertEquals(0x1E5A7FFFF7L, legacyInfo.features)
+        assertEquals(0L, legacyInfo.statusFlags)
     }
 }

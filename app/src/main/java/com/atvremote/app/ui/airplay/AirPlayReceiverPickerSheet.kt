@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,17 +65,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.atvremote.app.ui.theme.AtvColors
 import com.atvremote.core.discovery.model.AppleTvModelNames
+import com.atvremote.core.discovery.model.PairedAppleTv
 import com.atvremote.core.discovery.nsd.DiscoveredAirPlayDevice
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AirPlayReceiverPickerSheet(
+    pairedDevices: List<PairedAppleTv>,
+    pairedDeviceId: String?,
     receivers: List<DiscoveredAirPlayDevice>,
     selectedTargetId: String?,
     isConnected: Boolean,
     isDemoMode: Boolean,
     isScanning: Boolean,
     discoveryError: String?,
+    onSelectPairedDevice: (PairedAppleTv) -> Unit,
     onSelectReceiver: (DiscoveredAirPlayDevice) -> Unit,
     onManualConnect: (host: String, port: Int, name: String?) -> Unit,
     onRefreshDiscovery: () -> Unit,
@@ -84,6 +90,16 @@ fun AirPlayReceiverPickerSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showManualSection by remember { mutableStateOf(false) }
+
+    val nearbyOtherReceivers = remember(receivers, pairedDevices) {
+        if (pairedDevices.isEmpty()) {
+            receivers
+        } else {
+            receivers.filterNot { candidate ->
+                pairedDevices.any { paired -> matchesPairedDevice(candidate, paired) }
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -138,6 +154,42 @@ fun AirPlayReceiverPickerSheet(
 
             Spacer(Modifier.height(14.dp))
 
+            if (pairedDevices.isNotEmpty()) {
+                SectionLabel("PAIRED APPLE TVS")
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(AtvColors.SurfaceElevated)
+                        .border(0.75.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(16.dp)),
+                ) {
+                    pairedDevices.forEachIndexed { index, paired ->
+                        val matchedDiscovered = receivers.firstOrNull { matchesPairedDevice(it, paired) }
+                        val isSelected = !isDemoMode && (
+                            pairedDeviceId == paired.id ||
+                                selectedTargetId == paired.id ||
+                                (matchedDiscovered != null && selectedTargetId == matchedDiscovered.id)
+                            )
+                        val isRowConnected = isSelected && isConnected
+                        PairedAirPlayRow(
+                            device = paired,
+                            matchedDiscovered = matchedDiscovered,
+                            isSelected = isSelected,
+                            isConnected = isRowConnected,
+                            onClick = { onSelectPairedDevice(paired) },
+                        )
+                        if (index < pairedDevices.lastIndex) {
+                            HorizontalDivider(
+                                color = AtvColors.Hairline.copy(alpha = 0.65f),
+                                modifier = Modifier.padding(start = 62.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(20.dp))
+            }
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -161,7 +213,7 @@ fun AirPlayReceiverPickerSheet(
                     .border(0.75.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(16.dp)),
             ) {
                 when {
-                    discoveryError != null && receivers.isEmpty() -> {
+                    discoveryError != null && nearbyOtherReceivers.isEmpty() -> {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -184,7 +236,7 @@ fun AirPlayReceiverPickerSheet(
                         }
                     }
 
-                    receivers.isEmpty() -> {
+                    nearbyOtherReceivers.isEmpty() -> {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -200,17 +252,26 @@ fun AirPlayReceiverPickerSheet(
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isScanning) {
-                                        "Searching your Wi-Fi network…"
-                                    } else {
-                                        "No AirPlay receivers found"
+                                    text = when {
+                                        pairedDevices.isNotEmpty() && isScanning ->
+                                            "Searching for other receivers…"
+                                        pairedDevices.isNotEmpty() ->
+                                            "No other AirPlay receivers found"
+                                        isScanning ->
+                                            "Searching your Wi-Fi network…"
+                                        else ->
+                                            "No AirPlay receivers found"
                                     },
                                     color = AtvColors.TextPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
-                                    text = "Make sure your Apple TV is awake and on the same Wi-Fi network.",
+                                    text = if (pairedDevices.isNotEmpty()) {
+                                        "Your paired Apple TV is ready to select above."
+                                    } else {
+                                        "Make sure your Apple TV is awake and on the same Wi-Fi network."
+                                    },
                                     color = AtvColors.TextSecondary,
                                     fontSize = 12.sp,
                                 )
@@ -245,7 +306,7 @@ fun AirPlayReceiverPickerSheet(
                             )
                         }
 
-                        receivers.forEachIndexed { index, device ->
+                        nearbyOtherReceivers.forEachIndexed { index, device ->
                             val isSelected = !isDemoMode && selectedTargetId == device.id
                             val isRowConnected = isSelected && isConnected
                             AirPlayReceiverRow(
@@ -254,7 +315,7 @@ fun AirPlayReceiverPickerSheet(
                                 isConnected = isRowConnected,
                                 onClick = { onSelectReceiver(device) },
                             )
-                            if (index < receivers.lastIndex) {
+                            if (index < nearbyOtherReceivers.lastIndex) {
                                 HorizontalDivider(
                                     color = AtvColors.Hairline.copy(alpha = 0.65f),
                                     modifier = Modifier.padding(start = 62.dp),
@@ -659,4 +720,120 @@ private fun ActionRow(
             )
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PairedAirPlayRow(
+    device: PairedAppleTv,
+    matchedDiscovered: DiscoveredAirPlayDevice?,
+    isSelected: Boolean,
+    isConnected: Boolean,
+    onClick: () -> Unit,
+) {
+    val displayPort = matchedDiscovered?.port ?: device.airplayPort ?: 7000
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                    when {
+                        isConnected -> AtvColors.Green.copy(alpha = 0.18f)
+                        isSelected -> AtvColors.Blue.copy(alpha = 0.18f)
+                        else -> AtvColors.ButtonFill
+                    },
+                ),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Tv,
+                contentDescription = null,
+                tint = when {
+                    isConnected -> AtvColors.Green
+                    isSelected -> AtvColors.Blue
+                    else -> AtvColors.TextPrimary
+                },
+                modifier = Modifier.size(19.dp),
+            )
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = device.name,
+                color = AtvColors.TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${AppleTvModelNames.friendlyName(device.model)} · ${device.host}:$displayPort",
+                color = AtvColors.TextSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                CapabilityBadge(
+                    label = if (device.airplayCredentials != null) "AirPlay Paired" else "Paired TV",
+                    accent = if (device.airplayCredentials != null) AtvColors.Green else AtvColors.Blue,
+                )
+                if (matchedDiscovered?.supportsVideo == true) {
+                    CapabilityBadge(label = "Video", accent = AtvColors.Blue)
+                }
+                if (matchedDiscovered?.supportsPhoto == true) {
+                    CapabilityBadge(label = "Photo", accent = AtvColors.Cyan)
+                }
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        if (isSelected) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = if (isConnected) "Connected" else "Selected",
+                tint = if (isConnected) AtvColors.Green else AtvColors.Blue,
+                modifier = Modifier.size(20.dp),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = AtvColors.TextTertiary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+private fun matchesPairedDevice(
+    receiver: DiscoveredAirPlayDevice,
+    paired: PairedAppleTv,
+): Boolean {
+    val receiverId = normalizePickerId(receiver.deviceId) ?: normalizePickerId(receiver.id)
+    val pairedId = normalizePickerId(paired.id)
+    val pairedAtvId = normalizePickerId(paired.credentials.atvId)
+    if (receiverId != null && (receiverId == pairedId || receiverId == pairedAtvId)) {
+        return true
+    }
+    return receiver.host.equals(paired.host, ignoreCase = true)
+}
+
+private fun normalizePickerId(raw: String?): String? {
+    val cleaned = raw?.lowercase(Locale.ROOT)?.filter { it.isLetterOrDigit() }.orEmpty()
+    return cleaned.takeIf { it.length >= 6 }
 }

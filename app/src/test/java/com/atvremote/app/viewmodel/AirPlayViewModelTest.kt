@@ -10,12 +10,15 @@ import com.atvremote.core.airplay.AirPlayMediaKind
 import com.atvremote.core.airplay.AirPlayPhotoTransition
 import com.atvremote.core.airplay.AirPlayPinSession
 import com.atvremote.core.airplay.AirPlayPlaybackInfo
+import com.atvremote.core.airplay.AirPlayProbeResult
 import com.atvremote.core.airplay.AirPlayServerInfo
 import com.atvremote.core.airplay.ByteArrayMediaSource
 import com.atvremote.core.airplay.LocalMediaHttpServer
 import com.atvremote.core.airplay.MediaContentSource
+import com.atvremote.core.discovery.model.DiscoveredAppleTv
 import com.atvremote.core.discovery.model.PairedAppleTv
 import com.atvremote.core.discovery.nsd.AirPlayDiscovery
+import com.atvremote.core.discovery.nsd.AppleTvDiscovery
 import com.atvremote.core.discovery.nsd.DiscoveredAirPlayDevice
 import com.atvremote.core.discovery.storage.InMemoryPairedDeviceStore
 import com.atvremote.core.protocol.companion.HapCredentials
@@ -432,6 +435,183 @@ class AirPlayViewModelTest {
         awaitCondition { controller.stopCalls == 1 }
     }
 
+    @Test
+    fun pairedDevicesAppearInUiStateAndSelectPairedDeviceConnectsWithoutMdns() = runTest(testDispatcher) {
+        val paired = samplePaired(
+            id = "aabbccddeeff",
+            name = "Living Room Apple TV",
+            host = "192.168.1.25",
+        )
+        val store = InMemoryPairedDeviceStore(initial = listOf(paired))
+        val discovery = FakeAirPlayDiscovery() // emits nothing
+        var connectedHost: String? = null
+        var connectedPort: Int? = null
+        val controller = FakeAirPlayController(
+            onConnect = { host, port, _ ->
+                connectedHost = host
+                connectedPort = port
+                AirPlayServerInfo(deviceId = "AA:BB:CC:DD:EE:FF", name = "Living Room Apple TV")
+            },
+        )
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = discovery,
+            pairedDeviceStore = store,
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+        )
+
+        advanceUntilIdle()
+        assertEquals(listOf(paired), vm.uiState.value.pairedDevices)
+        assertTrue(vm.uiState.value.discoveredReceivers.isEmpty())
+
+        vm.selectPairedDevice(paired)
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.isConnected)
+        assertEquals("192.168.1.25", connectedHost)
+        assertEquals(7000, connectedPort)
+        assertEquals(paired.id, vm.uiState.value.pairedDeviceId)
+        assertFalse(vm.uiState.value.showReceiverPicker)
+
+        vm.onPhotosPicked(listOf(PhotoSlideItem("content://photos/1", "Family.jpg")))
+        vm.castPhotoAt(0)
+        advanceUntilIdle()
+        assertEquals(1, controller.castedPhotos.size)
+        assertEquals("Family.jpg", vm.uiState.value.nowCastingTitle)
+    }
+
+    @Test
+    fun openReceiverPickerDoesNotWipeAlreadyDiscoveredReceivers() = runTest(testDispatcher) {
+        val discovery = FakeAirPlayDiscovery()
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = discovery,
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { FakeAirPlayController() },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+        )
+
+        val receiver = sampleDiscoveredAirPlay("tv-1", "Living Room TV", "192.168.1.20")
+        vm.startDiscovery()
+        discovery.emit(listOf(receiver))
+        advanceUntilIdle()
+        assertEquals(listOf(receiver), vm.uiState.value.discoveredReceivers)
+        assertEquals(1, discovery.collectCount)
+
+        vm.openReceiverPicker()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.showReceiverPicker)
+        assertEquals(listOf(receiver), vm.uiState.value.discoveredReceivers)
+        assertEquals(1, discovery.collectCount)
+
+        vm.dismissReceiverPicker()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.showReceiverPicker)
+        assertEquals(listOf(receiver), vm.uiState.value.discoveredReceivers)
+        assertTrue(vm.uiState.value.isScanning)
+    }
+
+    @Test
+    fun companionDiscoveryAndDirectProbeAddReceiversWhenAirPlayMdnsIsEmpty() = runTest(testDispatcher) {
+        val airPlayDiscovery = FakeAirPlayDiscovery() // stays empty
+        val companionDiscovery = FakeCompanionDiscovery()
+        val probedHosts = mutableListOf<Pair<String, Int>>()
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = airPlayDiscovery,
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { FakeAirPlayController() },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+            companionDiscovery = companionDiscovery,
+            airPlayProber = { host, port ->
+                probedHosts += host to port
+                AirPlayProbeResult(
+                    host = host,
+                    port = port,
+                    serverInfo = AirPlayServerInfo(
+                        deviceId = "11:22:33:44:55:66",
+                        model = "AppleTV14,1",
+                        name = "Den Apple TV",
+                        features = 0x3C155FDE5A7FDFD5L,
+                    ),
+                    requiresAuth = false,
+                )
+            },
+        )
+
+        vm.startDiscovery()
+        companionDiscovery.emit(
+            listOf(
+                DiscoveredAppleTv(
+                    id = "112233445566",
+                    name = "Den Apple TV",
+                    host = "192.168.1.88",
+                    port = 49153,
+                    model = "AppleTV14,1",
+                    rapportVersion = "420.1",
+                    bluetoothAddress = null,
+                    macAddress = "11:22:33:44:55:66",
+                    isAppleTvModel = true,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        assertEquals(listOf("192.168.1.88" to 7000), probedHosts)
+        assertEquals(1, vm.uiState.value.discoveredReceivers.size)
+        val discovered = vm.uiState.value.discoveredReceivers.single()
+        assertEquals("Den Apple TV", discovered.name)
+        assertEquals("192.168.1.88", discovered.host)
+        assertEquals(7000, discovered.port)
+        assertTrue(discovered.supportsPhoto)
+        assertTrue(discovered.supportsVideo)
+    }
+
+    @Test
+    fun castPhotoAutoReconnectsOnceOnStaleConnectionFailure() = runTest(testDispatcher) {
+        var connectCalls = 0
+        var photoAttempt = 0
+        val controller = FakeAirPlayController(
+            onConnect = { _, _, _ ->
+                connectCalls++
+                AirPlayServerInfo(deviceId = "AA:BB:CC:DD:EE:FF", name = "Living Room TV")
+            },
+            onCastPhoto = {
+                photoAttempt++
+                if (photoAttempt == 1) {
+                    throw AirPlayException.ConnectionFailed("Broken pipe")
+                }
+            },
+        )
+        val vm = AirPlayViewModel(
+            airPlayDiscovery = FakeAirPlayDiscovery(),
+            pairedDeviceStore = InMemoryPairedDeviceStore(),
+            localMediaBridge = FakeLocalMediaBridge(),
+            lanAddressResolver = FakeLanAddressResolver("192.168.1.50"),
+            controllerFactory = { controller },
+            demoControllerFactory = { DemoAirPlayController(connectLatencyMs = 0L, pollIntervalMs = 0L) },
+        )
+
+        vm.selectReceiver(sampleDiscoveredAirPlay("tv-stale", "Living Room TV", "192.168.1.45"))
+        advanceUntilIdle()
+        assertEquals(1, connectCalls)
+
+        vm.onPhotosPicked(listOf(PhotoSlideItem("content://photos/9", "Sunset.jpg")))
+        vm.castPhotoAt(0)
+        advanceUntilIdle()
+
+        assertEquals(2, connectCalls)
+        assertEquals(2, photoAttempt)
+        assertEquals(1, controller.castedPhotos.size)
+        assertEquals("Sunset.jpg", vm.uiState.value.nowCastingTitle)
+        assertNull(vm.uiState.value.errorMessage)
+        assertFalse(vm.uiState.value.isCastingBusy)
+    }
+
     private fun TestScope.awaitCondition(
         timeoutMs: Long = 2_000L,
         predicate: () -> Boolean,
@@ -451,8 +631,20 @@ class AirPlayViewModelTest {
 
     private class FakeAirPlayDiscovery : AirPlayDiscovery {
         private val devicesFlow = MutableStateFlow<List<DiscoveredAirPlayDevice>>(emptyList())
-        override fun discoverAirPlayDevices(includeNonAppleTv: Boolean): Flow<List<DiscoveredAirPlayDevice>> = devicesFlow
+        var collectCount = 0
+        override fun discoverAirPlayDevices(includeNonAppleTv: Boolean): Flow<List<DiscoveredAirPlayDevice>> {
+            collectCount++
+            return devicesFlow
+        }
         fun emit(devices: List<DiscoveredAirPlayDevice>) {
+            devicesFlow.value = devices
+        }
+    }
+
+    private class FakeCompanionDiscovery : AppleTvDiscovery {
+        private val devicesFlow = MutableStateFlow<List<DiscoveredAppleTv>>(emptyList())
+        override fun discoverDevices(includeNonAppleTv: Boolean): Flow<List<DiscoveredAppleTv>> = devicesFlow
+        fun emit(devices: List<DiscoveredAppleTv>) {
             devicesFlow.value = devices
         }
     }
@@ -507,6 +699,7 @@ class AirPlayViewModelTest {
         private val onBeginPinPairing: suspend (host: String) -> AirPlayPinSession = {
             FakeAirPlayPinSession { sampleCredentials("pin") }
         },
+        private val onCastPhoto: suspend () -> Unit = {},
     ) : AirPlayController {
 
         private val _connectionState = MutableStateFlow<AirPlayConnectionState>(AirPlayConnectionState.Disconnected)
@@ -562,6 +755,7 @@ class AirPlayViewModelTest {
             assetKey: String,
             transition: AirPlayPhotoTransition,
         ) {
+            onCastPhoto()
             castedPhotos += CastedPhotoCall(jpegBytes, assetKey, transition)
             _playbackInfo.value = AirPlayPlaybackInfo()
         }
