@@ -19,6 +19,7 @@ dependencyResolutionManagement {
 rootProject.name = "aTV-remote"
 
 include(":core:protocol")
+include(":core:airplay")
 include(":core:discovery")
 include(":core:findremote")
 include(":app")

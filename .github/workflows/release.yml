@@ -184,7 +184,7 @@ jobs:
           echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
 
       - name: Run quality gate (unit tests, loopback tests, and Android Lint)
-        run: ./gradlew :core:protocol:test testDebugUnitTest lintDebug --stacktrace
+        run: ./gradlew :core:protocol:test :core:airplay:test testDebugUnitTest lintDebug --stacktrace
 
       - name: Build Debug APK, Release APK, and Release AAB
         run: |

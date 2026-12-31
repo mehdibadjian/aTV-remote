@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Airplay
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ClosedCaption
@@ -80,6 +81,8 @@ import kotlinx.coroutines.delay
 fun RemoteScreen(
     viewModel: RemoteViewModel,
     onOpenFindRemote: () -> Unit,
+    onOpenAirPlay: () -> Unit,
+    isAirPlayCasting: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -211,8 +214,10 @@ fun RemoteScreen(
                 isConnected = isConnected,
                 isDemoMode = state.isDemoMode,
                 hasActiveDevice = state.activeDevice != null,
+                isAirPlayCasting = isAirPlayCasting,
                 onToggleInputMode = { viewModel.toggleInputMode() },
                 onOpenApps = { viewModel.openAppsSheet() },
+                onOpenAirPlay = onOpenAirPlay,
                 onSiri = { viewModel.holdButton(HidCommand.Siri, 900L) },
                 onDisconnectOrSwitch = {
                     if (isConnected) {
@@ -742,8 +747,10 @@ private fun BottomUtilityBar(
     isConnected: Boolean,
     isDemoMode: Boolean,
     hasActiveDevice: Boolean,
+    isAirPlayCasting: Boolean,
     onToggleInputMode: () -> Unit,
     onOpenApps: () -> Unit,
+    onOpenAirPlay: () -> Unit,
     onSiri: () -> Unit,
     onDisconnectOrSwitch: () -> Unit,
 ) {
@@ -752,13 +759,17 @@ private fun BottomUtilityBar(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        // Touchpad / Clickpad toggle
+        // Touchpad / Clickpad icon-only toggle so all 5 pills fit cleanly on 360dp widths
         IosRemotePillButton(
             onClick = onToggleInputMode,
             height = 38.dp,
             contentPaddingHorizontal = 10.dp,
             containerColor = AtvColors.SurfaceElevated,
-            contentDescription = "Switch input mode",
+            contentDescription = if (inputMode == RemoteInputMode.Touchpad) {
+                "Switch to Clickpad"
+            } else {
+                "Switch to Touchpad"
+            },
         ) {
             Icon(
                 imageVector = if (inputMode == RemoteInputMode.Touchpad) {
@@ -768,15 +779,7 @@ private fun BottomUtilityBar(
                 },
                 contentDescription = null,
                 tint = AtvColors.TextPrimary,
-                modifier = Modifier.size(15.dp),
-            )
-            Text(
-                text = if (inputMode == RemoteInputMode.Touchpad) "Clickpad" else "Touchpad",
-                color = AtvColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                softWrap = false,
+                modifier = Modifier.size(16.dp),
             )
         }
 
@@ -785,7 +788,7 @@ private fun BottomUtilityBar(
             onClick = onOpenApps,
             height = 38.dp,
             enabled = isConnected,
-            contentPaddingHorizontal = 10.dp,
+            contentPaddingHorizontal = 9.dp,
             containerColor = AtvColors.SurfaceElevated,
             contentDescription = "Open apps",
         ) {
@@ -805,13 +808,46 @@ private fun BottomUtilityBar(
             )
         }
 
+        // AirPlay button (glows iOS Blue while casting)
+        IosRemotePillButton(
+            onClick = onOpenAirPlay,
+            height = 38.dp,
+            contentPaddingHorizontal = 9.dp,
+            containerColor = if (isAirPlayCasting) {
+                AtvColors.Blue.copy(alpha = 0.22f)
+            } else {
+                AtvColors.SurfaceElevated
+            },
+            borderColor = if (isAirPlayCasting) {
+                AtvColors.Blue.copy(alpha = 0.72f)
+            } else {
+                Color.White.copy(alpha = 0.1f)
+            },
+            contentDescription = if (isAirPlayCasting) "AirPlay casting active" else "Open AirPlay",
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Airplay,
+                contentDescription = null,
+                tint = if (isAirPlayCasting) AtvColors.Blue else AtvColors.TextPrimary,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = "AirPlay",
+                color = if (isAirPlayCasting) AtvColors.Blue else AtvColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+
         // Siri button
         IosRemotePillButton(
             onClick = onSiri,
             onLongClick = onSiri,
             height = 38.dp,
             enabled = isConnected,
-            contentPaddingHorizontal = 10.dp,
+            contentPaddingHorizontal = 9.dp,
             containerColor = AtvColors.SurfaceElevated,
             borderColor = AtvColors.Cyan.copy(alpha = 0.25f),
             contentDescription = "Siri",
@@ -836,7 +872,7 @@ private fun BottomUtilityBar(
         IosRemotePillButton(
             onClick = onDisconnectOrSwitch,
             height = 38.dp,
-            contentPaddingHorizontal = 10.dp,
+            contentPaddingHorizontal = 9.dp,
             containerColor = if (isDemoMode) {
                 AtvColors.Cyan.copy(alpha = 0.16f)
             } else {

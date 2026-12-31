@@ -109,6 +109,7 @@ android {
 
 dependencies {
     implementation(project(":core:protocol"))
+    implementation(project(":core:airplay"))
     implementation(project(":core:discovery"))
     implementation(project(":core:findremote"))
 

@@ -27,4 +27,6 @@ data class PairedAppleTv(
     val lastConnectedEpochMs: Long,
     val pinnedRemoteBleAddress: String? = null,
     val pinnedRemoteName: String? = null,
+    val airplayPort: Int? = null,
+    val airplayCredentials: HapCredentials? = null,
 )

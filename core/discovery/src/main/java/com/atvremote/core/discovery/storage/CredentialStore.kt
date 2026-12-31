@@ -3,6 +3,7 @@ package com.atvremote.core.discovery.storage
 import android.content.Context
 import android.util.Log
 import com.atvremote.core.discovery.model.PairedAppleTv
+import com.atvremote.core.protocol.companion.HapCredentials
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -26,6 +27,7 @@ interface PairedDeviceStore {
     suspend fun remove(id: String)
     suspend fun updateEndpoint(id: String, host: String, port: Int)
     suspend fun updatePinnedRemote(id: String, bleAddress: String?, remoteName: String?)
+    suspend fun updateAirPlayConfig(id: String, airplayPort: Int?, credentials: HapCredentials?)
     suspend fun markLastConnected(id: String)
 }
 
@@ -76,6 +78,25 @@ class AndroidKeystorePairedDeviceStore(
                     existing.copy(
                         pinnedRemoteBleAddress = bleAddress,
                         pinnedRemoteName = remoteName,
+                    )
+                }
+            }
+        }
+    }
+
+    override suspend fun updateAirPlayConfig(
+        id: String,
+        airplayPort: Int?,
+        credentials: HapCredentials?,
+    ) {
+        mutate { current ->
+            updatePairedDevice(current, id) { existing ->
+                if (existing.airplayPort == airplayPort && existing.airplayCredentials == credentials) {
+                    existing
+                } else {
+                    existing.copy(
+                        airplayPort = airplayPort,
+                        airplayCredentials = credentials,
                     )
                 }
             }
@@ -164,6 +185,25 @@ class InMemoryPairedDeviceStore(
                     pinnedRemoteBleAddress = bleAddress,
                     pinnedRemoteName = remoteName,
                 )
+            }
+        }
+    }
+
+    override suspend fun updateAirPlayConfig(
+        id: String,
+        airplayPort: Int?,
+        credentials: HapCredentials?,
+    ) {
+        mutate { current ->
+            updatePairedDevice(current, id) { existing ->
+                if (existing.airplayPort == airplayPort && existing.airplayCredentials == credentials) {
+                    existing
+                } else {
+                    existing.copy(
+                        airplayPort = airplayPort,
+                        airplayCredentials = credentials,
+                    )
+                }
             }
         }
     }

@@ -8,7 +8,8 @@ An Android remote control app for Apple TV built with Kotlin and Jetpack Compose
 - **iOS-Style Remote Control**: Toggleable **Touchpad** and **Clickpad** navigation surfaces, playback/menu/TV/power controls, and hardware volume button integration.
 - **Find Remote**: Bluetooth Low Energy (BLE) proximity radar with haptic feedback and candidate pinning to help locate a misplaced Siri Remote.
 - **Apps Launcher & Remote Keyboard**: Quick-launch installed Apple TV apps and type text from your Android keyboard directly into tvOS text fields.
-- **Demo Mode**: Explore the full remote interface, navigation modes, and UI flows without a physical Apple TV on the network.
+- **AirPlay Casting**: Stream video/audio URLs (MP4, HLS `.m3u8`), cast local phone videos/audio over an embedded LAN HTTP range server, display JPEG photos & slideshows with transitions, and share links/media directly via the Android Share Sheet (`ACTION_SEND`).
+- **Demo Mode**: Explore the full remote interface, navigation modes, AirPlay casting controls, and UI flows without a physical Apple TV on the network.
 
 ## Architecture
 
@@ -16,9 +17,10 @@ aTV Remote is structured as a multi-module Gradle project targeting Android 8.0+
 
 | Module | Type | Responsibility |
 | --- | --- | --- |
-| `:app` | Android Application | Jetpack Compose UI (Discovery, Pairing, Remote, Apps, Keyboard, Find Remote, Demo Mode), navigation, ViewModels, and release packaging. |
+| `:app` | Android Application | Jetpack Compose UI (Discovery, Pairing, Remote, AirPlay, Apps, Keyboard, Find Remote, Demo Mode), Android media bridge, Share Sheet handling, navigation, ViewModels, and release packaging. |
 | `:core:protocol` | Kotlin JVM | Pure JVM implementation of the Companion Link transport, OPACK codec, HAP SRP-6a pairing, Ed25519/X25519 verification, ChaCha20-Poly1305 encryption, and loopback protocol tests. |
-| `:core:discovery` | Android Library | mDNS/NSD discovery for `_companion-link._tcp` services, device metadata parsing, and pairing/connection persistence. |
+| `:core:airplay` | Kotlin JVM | Pure JVM AirPlay client (HAP control-channel ChaCha20-Poly1305 framing, transient & PIN pairing, XML/binary plist codecs, video/photo playback controls), embedded `Range`-capable local LAN HTTP media server, and loopback tests. |
+| `:core:discovery` | Android Library | mDNS/NSD discovery for `_companion-link._tcp` and `_airplay._tcp` services, TXT capability parsing, and encrypted pairing/AirPlay credential persistence. |
 | `:core:findremote` | Android Library | BLE scanning, RSSI signal filtering, trend/proximity estimation, and candidate pinning for finding a Siri Remote. |
 
 ```mermaid
@@ -26,11 +28,14 @@ flowchart TD
     app[":app (Compose UI & App Shell)"]
     discovery[":core:discovery (mDNS / NSD)"]
     protocol[":core:protocol (Companion Link & OPACK)"]
+    airplay[":core:airplay (AirPlay & Local HTTP Server)"]
     findremote[":core:findremote (BLE Proximity)"]
 
     app --> protocol
+    app --> airplay
     app --> discovery
     app --> findremote
+    airplay --> protocol
     discovery --> protocol
 ```
 
@@ -45,6 +50,15 @@ flowchart TD
 - **Payload Codec (`OPACK`)**: Compact Apple binary object serialization supporting maps, arrays, strings, integers, floats, booleans, dates, UUIDs, and raw byte payloads.
 - **Navigation Input (Touch Session vs. Arrows)**: tvOS distinguishes between continuous touchpad/swipe gesture sessions and discrete directional button presses; the client supports both modes so you can switch smoothly between **Touchpad** and **Clickpad** controls.
 
+## AirPlay Notes
+
+`:core:airplay` implements AirPlay video, local media, and photo casting over Wi-Fi:
+
+- **Discovery**: Browses `_airplay._tcp.` via crash-safe Android NSD (`SafeNsdCallbackExecutor`) and parses 64-bit `features` and `flags` masks (video, photo, audio, transient pairing, PIN/password requirements).
+- **Authentication & Encryption**: Supports open receivers, AirPlay 2 transient HAP pairing (`X-Apple-HKP: 4`, M1–M4), persistent PIN pairing (`X-Apple-HKP: 3`, `/pair-pin-start` with `X-Apple-Client-Name`, M1–M6), and `Pair-Verify` reconnects over 1024-byte `uint16_le`-framed ChaCha20-Poly1305 control channels (`Control-Write-Encryption-Key` / `Control-Read-Encryption-Key`).
+- **Local Media Casting**: Uses Android's Storage Access Framework (`OpenDocument` / `OpenMultipleDocuments` — no broad storage permissions required) and serves local videos/audio over an embedded HTTP/1.1 `LocalMediaHttpServer` with full `Range` (`206 Partial Content`) support and unguessable token URLs so Apple TV plays and scrubs smoothly.
+- **Photos & Share Sheet**: Resizes/encodes selected images to JPEG on `Dispatchers.IO` and uploads via `PUT /photo` with transition headers (`None`, `Dissolve`, `SlideLeft`, `SlideRight`). Supports `ACTION_SEND` from other Android apps for URLs, images, videos, and audio.
+
 ## Find Remote (BLE) Notes
 
 - **Signal Processing**: Raw BLE advertisements are smoothed using a **median-of-3** filter followed by an **Exponential Moving Average (EMA)**, **hysteresis** thresholds to reduce distance jitter, and **trend** tracking (warmer/colder feedback).
@@ -56,8 +70,8 @@ flowchart TD
 Ensure **JDK 21** and the **Android SDK (API 35)** are installed (`ANDROID_HOME` configured).
 
 ```bash
-# Run JVM protocol loopback tests and Android debug unit tests
-./gradlew :core:protocol:test testDebugUnitTest
+# Run JVM protocol/airplay loopback tests and Android debug unit tests
+./gradlew :core:protocol:test :core:airplay:test testDebugUnitTest
 
 # Run Android Lint across all modules
 ./gradlew lintDebug
@@ -95,7 +109,7 @@ For local release signing, set `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `
 
 Triggered on pull requests to `main` (and manual `workflow_dispatch`):
 
-1. Runs `:core:protocol:test` and `testDebugUnitTest`.
+1. Runs `:core:protocol:test`, `:core:airplay:test`, and `testDebugUnitTest`.
 2. Runs `lintDebug`.
 3. Builds Debug APK, Release APK, and Release AAB.
 4. Uploads `test-reports`, `lint-reports` (even on failure), and `ci-apks-and-bundle` workflow artifacts.
@@ -111,7 +125,7 @@ Each run:
    - `versionCode`: `<run_number>`
    - Git tag: `v<versionName>`
 2. Configures release signing from GitHub Actions secrets, or falls back to an ephemeral CI-generated self-signed keystore (and adds a warning to the release notes).
-3. Runs the full quality gate (`:core:protocol:test testDebugUnitTest lintDebug`).
+3. Runs the full quality gate (`:core:protocol:test :core:airplay:test testDebugUnitTest lintDebug`).
 4. Builds all artifacts with `-PversionCode` and `-PversionName`.
 5. Stages and publishes these release assets to both workflow artifacts and the GitHub Release:
    - `aTV-remote-vX.Y.Z-release.apk`

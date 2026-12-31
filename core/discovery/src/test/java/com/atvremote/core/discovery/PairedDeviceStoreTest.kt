@@ -173,6 +173,101 @@ class PairedDeviceStoreTest {
         assertTrue(target.exists())
     }
 
+    @Test
+    fun decodesLegacyJsonWithoutAirPlayFieldsAsNullDefaults() {
+        val legacyJson = """
+            [
+              {
+                "id": "atv-legacy",
+                "name": "Living Room",
+                "host": "192.168.1.10",
+                "port": 49152,
+                "model": "AppleTV14,1",
+                "credentials": {
+                  "atvId": "atv-1",
+                  "atvLtpkHex": "${"aa".repeat(32)}",
+                  "clientId": "client-1",
+                  "clientLtskHex": "${"bb".repeat(32)}",
+                  "rpId": "rp-1"
+                },
+                "pairedAtEpochMs": 1000,
+                "lastConnectedEpochMs": 2000
+              }
+            ]
+        """.trimIndent()
+
+        val decoded = decodePairedDevices(legacyJson)
+        assertEquals(1, decoded.size)
+        val device = decoded.single()
+        assertEquals("atv-legacy", device.id)
+        assertNull(device.pinnedRemoteBleAddress)
+        assertNull(device.pinnedRemoteName)
+        assertNull(device.airplayPort)
+        assertNull(device.airplayCredentials)
+    }
+
+    @Test
+    fun jsonSerializationRoundTripsAirPlayFields() {
+        val airplayCreds = HapCredentials(
+            atvId = "ap-atv-1",
+            atvLtpkHex = "cc".repeat(32),
+            clientId = "ap-client-1",
+            clientLtskHex = "dd".repeat(32),
+            rpId = "ap-rp-1",
+        )
+        val original = listOf(
+            sampleDevice(
+                id = "atv-1",
+                name = "Living Room",
+                airplayPort = 7000,
+                airplayCredentials = airplayCreds,
+            )
+        )
+
+        val encoded = encodePairedDevices(original)
+        val decoded = decodePairedDevices(encoded)
+        assertEquals(original, decoded)
+        assertEquals(7000, decoded.single().airplayPort)
+        assertEquals(airplayCreds, decoded.single().airplayCredentials)
+    }
+
+    @Test
+    fun updateAirPlayConfigUpdatesOnlyMatchingDevice() = runTest {
+        val airplayCreds = HapCredentials(
+            atvId = "ap-atv-a",
+            atvLtpkHex = "11".repeat(32),
+            clientId = "ap-client-a",
+            clientLtskHex = "22".repeat(32),
+            rpId = "ap-rp-a",
+        )
+        val store = InMemoryPairedDeviceStore(
+            initial = listOf(
+                sampleDevice(id = "a", name = "One", lastConnected = 200L),
+                sampleDevice(id = "b", name = "Two", lastConnected = 100L),
+            )
+        )
+
+        store.updateAirPlayConfig("a", 7000, airplayCreds)
+
+        val first = store.pairedDevices.value.first { it.id == "a" }
+        val second = store.pairedDevices.value.first { it.id == "b" }
+        assertEquals(7000, first.airplayPort)
+        assertEquals(airplayCreds, first.airplayCredentials)
+        assertNull(second.airplayPort)
+        assertNull(second.airplayCredentials)
+
+        // Updating a missing ID leaves existing devices untouched.
+        store.updateAirPlayConfig("missing", 7001, airplayCreds)
+        assertEquals(7000, store.pairedDevices.value.first { it.id == "a" }.airplayPort)
+        assertNull(store.pairedDevices.value.first { it.id == "b" }.airplayPort)
+
+        // Clearing fields sets them back to null.
+        store.updateAirPlayConfig("a", null, null)
+        val cleared = store.pairedDevices.value.first { it.id == "a" }
+        assertNull(cleared.airplayPort)
+        assertNull(cleared.airplayCredentials)
+    }
+
     private fun sampleDevice(
         id: String,
         name: String,
@@ -183,6 +278,8 @@ class PairedDeviceStoreTest {
         lastConnected: Long = 2_000L,
         pinnedRemoteBleAddress: String? = null,
         pinnedRemoteName: String? = null,
+        airplayPort: Int? = null,
+        airplayCredentials: HapCredentials? = null,
     ) = PairedAppleTv(
         id = id,
         name = name,
@@ -200,5 +297,7 @@ class PairedDeviceStoreTest {
         lastConnectedEpochMs = lastConnected,
         pinnedRemoteBleAddress = pinnedRemoteBleAddress,
         pinnedRemoteName = pinnedRemoteName,
+        airplayPort = airplayPort,
+        airplayCredentials = airplayCredentials,
     )
 }

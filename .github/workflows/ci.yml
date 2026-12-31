@@ -35,7 +35,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run unit and protocol loopback tests
-        run: ./gradlew :core:protocol:test testDebugUnitTest --stacktrace
+        run: ./gradlew :core:protocol:test :core:airplay:test testDebugUnitTest --stacktrace
 
       - name: Run Android Lint
         run: ./gradlew lintDebug --stacktrace
